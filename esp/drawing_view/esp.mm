@@ -104,6 +104,7 @@ uint64_t Moudule_Base = -1;
 
 - (void)update_data
 {
+    NSLog(@"[Flork] offsets 1.135.1");
     CFTimeInterval t = CACurrentMediaTime();
     CGSize size = self.bounds.size;
     
@@ -126,12 +127,31 @@ uint64_t Moudule_Base = -1;
     uint64_t myPawnObject = getLocalPlayer(match);
     if (!isVaildPtr(myPawnObject)) return;
     
-    uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x2B0);
+    uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x3F0);
     Vector3 myLocation = getPositionExt(mainCameraTransform);
     
-    uint64_t player = ReadAddr<uint64_t>(match + 0xC8);
-    uint64_t tValue = ReadAddr<uint64_t>(player + 0x28);
-    int coutValue = ReadAddr<int>(tValue + 0x18);
+    static int lastListOffset = 0;
+    int listOffset = 0x158;
+    uint64_t listObj = ReadAddr<uint64_t>(match + listOffset);
+    if (!isVaildPtr(listObj) || ReadAddr<int>(listObj + 0x18) == 0) {
+        listOffset = 0x160;
+        listObj = ReadAddr<uint64_t>(match + listOffset);
+    }
+    if (!isVaildPtr(listObj) || ReadAddr<int>(listObj + 0x18) == 0) {
+        listOffset = 0x570;
+        listObj = ReadAddr<uint64_t>(match + listOffset);
+    }
+    if (!isVaildPtr(listObj)) return;
+    uint64_t tValue = ReadAddr<uint64_t>(listObj + 0x10);
+    if (!isVaildPtr(tValue)) return;
+    int coutValue = ReadAddr<int>(listObj + 0x18);
+    int arrLen = ReadAddr<int>(tValue + 0x18);
+    if (arrLen > 0 && arrLen < coutValue) coutValue = arrLen;
+    if (coutValue <= 0 || coutValue > 200) return;
+    if (listOffset != lastListOffset) {
+        lastListOffset = listOffset;
+        NSLog(@"[Flork] player list offset 0x%x", listOffset);
+    }
     
     float *matrix = GetViewMatrix(camera);
 
