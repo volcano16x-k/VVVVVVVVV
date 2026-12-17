@@ -27,9 +27,9 @@ static const CGFloat _gAuthorLabelBottomConstraintConstantRegular = -80.f;
     return IsHUDEnabled();
 }
 
-- (void)setHUDEnabled:(BOOL)enabled
+- (BOOL)setHUDEnabled:(BOOL)enabled
 {
-    SetHUDEnabled(enabled);
+    return SetHUDEnabled(enabled);
 }
 
 - (void)loadView {
@@ -158,29 +158,65 @@ static const CGFloat _gAuthorLabelBottomConstraintConstantRegular = -80.f;
     [[UIApplication sharedApplication] openURL:repoURL options:@{} completionHandler:nil];
 }
 
+- (void)showHUDLaunchFailureAlert
+{
+    NSString *diagnostic = HUDLastLaunchDiagnostic() ?: @"No diagnostic was recorded.";
+    NSString *message = [NSString stringWithFormat:@"The HUD process did not stay running.\n%@\n\nMake sure TrollSpeed was installed with TrollStore (it needs TrollStore entitlements) and check the device Console for [Flork] logs.", diagnostic];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"HUD did not start"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)pollHUDStateExpectingEnabled:(BOOL)expectEnabled attempt:(NSInteger)attempt
+{
+    BOOL enabled = [self isHUDEnabled];
+    BOOL timedOut = (attempt >= 25); // ~3.75s
+
+    if (enabled == expectEnabled || timedOut)
+    {
+        [self reloadMainButtonState];
+        [self.backgroundView setUserInteractionEnabled:YES];
+        if (expectEnabled && !enabled) {
+            [self showHUDLaunchFailureAlert];
+        }
+        return;
+    }
+
+    __weak RootViewController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf pollHUDStateExpectingEnabled:expectEnabled attempt:attempt + 1];
+    });
+}
+
 - (void)tapMainButton:(UIButton *)sender
 {
     BOOL isNowEnabled = [self isHUDEnabled];
-    [self setHUDEnabled:!isNowEnabled];
-    isNowEnabled = !isNowEnabled;
+    [self.backgroundView setUserInteractionEnabled:NO];
 
-    if (isNowEnabled)
+    if (!isNowEnabled)
     {
-        [self.backgroundView setUserInteractionEnabled:NO];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self reloadMainButtonState];
-                [self.backgroundView setUserInteractionEnabled:YES];
-            });
-        });
+        [mainButton setTitle:NSLocalizedString(@"Starting HUD…", nil) forState:UIControlStateNormal];
+        BOOL spawned = [self setHUDEnabled:YES];
+        BOOL alreadyRunning = [self isHUDEnabled];
+
+        if (!spawned && !alreadyRunning)
+        {
+            NSLog(@"[Flork] HUD launch failed synchronously: %@", HUDLastLaunchDiagnostic());
+            [self reloadMainButtonState];
+            [self.backgroundView setUserInteractionEnabled:YES];
+            [self showHUDLaunchFailureAlert];
+            return;
+        }
+
+        [self pollHUDStateExpectingEnabled:YES attempt:0];
     }
     else
     {
-        [self.backgroundView setUserInteractionEnabled:NO];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self reloadMainButtonState];
-            [self.backgroundView setUserInteractionEnabled:YES];
-        });
+        [mainButton setTitle:NSLocalizedString(@"Stopping HUD…", nil) forState:UIControlStateNormal];
+        [self setHUDEnabled:NO];
+        [self pollHUDStateExpectingEnabled:NO attempt:0];
     }
 }
 

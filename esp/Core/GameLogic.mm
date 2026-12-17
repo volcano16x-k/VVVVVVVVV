@@ -506,3 +506,15 @@ int get_CurHP(uint64_t Player) {
 int get_MaxHP(uint64_t Player) {
     return GetDataUInt16(Player, 1);
 }
+
+bool ESPIsGameFacadeConfirmed(void) {
+    return gGameFacadeConfirmed.load();
+}
+
+bool ESPIsGameFacadeScanInProgress(void) {
+    return gGameFacadeScanInProgress.load();
+}
+
+uint64_t ESPGetGameFacadeRVA(void) {
+    return gGameFacadeRVA.load();
+}

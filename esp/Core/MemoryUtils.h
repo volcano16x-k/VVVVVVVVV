@@ -31,6 +31,9 @@ bool _read(long addr, void *buffer, int len);
 // while the game is not running.
 bool ESPEnsureTargetTask(const char *GameProcessName);
 
+// Human-readable attach/scan status for the on-screen HUD diagnostics.
+void ESPGetTargetStatusText(char *buffer, size_t size);
+
 // Incremented whenever the target task is replaced. Cached offsets are only
 // valid for one generation.
 uint64_t ESPGetTargetGeneration(void);

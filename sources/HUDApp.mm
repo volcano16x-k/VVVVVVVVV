@@ -103,10 +103,13 @@ int main(int argc, char *argv[])
             pid_t pid = getpid();
 
             NSString *pidString = [NSString stringWithFormat:@"%d", pid];
-            [pidString writeToFile:ROOT_PATH_NS(PID_PATH)
-                        atomically:YES
-                          encoding:NSUTF8StringEncoding
-                             error:nil];
+            NSError *pidError = nil;
+            BOOL wrotePID = [pidString writeToFile:ROOT_PATH_NS(PID_PATH)
+                                        atomically:YES
+                                          encoding:NSUTF8StringEncoding
+                                             error:&pidError];
+            NSLog(@"[Flork] HUD process started pid=%d pidPath=%@ wrotePID=%d error=%@",
+                  pid, ROOT_PATH_NS(PID_PATH), wrotePID, pidError);
 
             [UIScreen initialize];
             CFRunLoopGetCurrent();

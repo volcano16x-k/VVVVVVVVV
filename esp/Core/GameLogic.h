@@ -19,4 +19,8 @@ int get_CurHP(uint64_t Player);
 int get_MaxHP(uint64_t Player);
 bool isLocalTeamMate(uint64_t localPlayer, uint64_t Player);
 
+bool ESPIsGameFacadeConfirmed(void);
+bool ESPIsGameFacadeScanInProgress(void);
+uint64_t ESPGetGameFacadeRVA(void);
+
 #endif

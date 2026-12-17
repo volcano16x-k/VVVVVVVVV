@@ -22,6 +22,44 @@ static time_t gLastTargetGoneLog = 0;
 static time_t gLastAttachFailLog = 0;
 static time_t gLastImageMissLog = 0;
 
+enum ESPTargetStatus {
+    ESPTargetWaitingForGame = 0,
+    ESPTargetAttachFailed = 1,
+    ESPTargetScanningImage = 2,
+    ESPTargetImageReady = 3,
+};
+static std::atomic<int> gTargetStatus(ESPTargetWaitingForGame);
+static std::atomic<int> gLastAttachKr(0);
+static std::atomic<int> gAttachedPid(0);
+
+void ESPGetTargetStatusText(char *buffer, size_t size)
+{
+    if (buffer == NULL || size == 0) return;
+    buffer[0] = '\0';
+
+    int status = gTargetStatus.load();
+    switch (status) {
+        case ESPTargetWaitingForGame:
+            snprintf(buffer, size, "HUD active\nWaiting for Free Fire...");
+            break;
+        case ESPTargetAttachFailed:
+            snprintf(buffer, size, "HUD active\ntask_for_pid(%d) failed (kr=%d).\nTrollStore install required.",
+                     gAttachedPid.load(), gLastAttachKr.load());
+            break;
+        case ESPTargetScanningImage:
+            snprintf(buffer, size, "HUD attached (pid %d)\nScanning UnityFramework...",
+                     gAttachedPid.load());
+            break;
+        case ESPTargetImageReady:
+            snprintf(buffer, size, "HUD attached (pid %d)\nUnityFramework found; waiting for match...",
+                     gAttachedPid.load());
+            break;
+        default:
+            snprintf(buffer, size, "HUD active");
+            break;
+    }
+}
+
 static void ESPLog(const char *fmt, ...)
 {
     char buffer[512];
@@ -229,6 +267,7 @@ bool ESPEnsureTargetTask(const char *GameProcessName) {
 
     pid_t pid = GetGameProcesspid((char *)GameProcessName);
     if (pid <= 0) {
+        gTargetStatus.store(ESPTargetWaitingForGame);
         if (gTargetPid != -1 || get_task != MACH_PORT_NULL) {
             if (get_task != MACH_PORT_NULL) {
                 mach_port_deallocate(mach_task_self(), get_task);
@@ -256,6 +295,9 @@ bool ESPEnsureTargetTask(const char *GameProcessName) {
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
     if (kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        gLastAttachKr.store((int)kr);
+        gAttachedPid.store((int)pid);
+        gTargetStatus.store(ESPTargetAttachFailed);
         time_t now = time(NULL);
         if (now - gLastAttachFailLog >= 10) {
             gLastAttachFailLog = now;
@@ -267,6 +309,9 @@ bool ESPEnsureTargetTask(const char *GameProcessName) {
 
     get_task = task;
     gTargetPid = pid;
+    gLastAttachKr.store(0);
+    gAttachedPid.store((int)pid);
+    gTargetStatus.store(ESPTargetScanningImage);
     gUnityFrameworkBase = 0;
     gTargetGeneration.fetch_add(1);
     ESPLog("[Flork] attached to freefireth pid=%d", pid);
@@ -299,6 +344,7 @@ vm_map_offset_t GetGameModule_Base(char* GameProcessName) {
     uint64_t base = ESPFindUnityFrameworkImage();
     if (base != 0) {
         gUnityFrameworkBase = base;
+        gTargetStatus.store(ESPTargetImageReady);
     }
     return (vm_map_offset_t)gUnityFrameworkBase;
 }

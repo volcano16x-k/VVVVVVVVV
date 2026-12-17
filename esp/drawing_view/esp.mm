@@ -1,4 +1,5 @@
 #import "esp.h"
+#import <cmath>
 
 #define sWidth  [UIScreen mainScreen].bounds.size.width
 #define sHeight [UIScreen mainScreen].bounds.size.height
@@ -8,6 +9,8 @@
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) CADisplayLink *displayLinkDATA;
 @property (nonatomic, strong) NSArray<NSValue *> *boxesData;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, copy) NSString *statusText;
 @end
 
 uint64_t Moudule_Base = 0;
@@ -35,6 +38,7 @@ uint64_t Moudule_Base = 0;
     if (self.superview) {
         self.frame = self.superview.bounds;
     }
+    [self layoutStatusLabel];
     [self updateBoxes];
 }
 
@@ -97,17 +101,70 @@ uint64_t Moudule_Base = 0;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+#pragma mark - Status label
+
+- (void)ensureStatusLabel {
+    if (self.statusLabel) return;
+
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.numberOfLines = 0;
+    label.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+    label.layer.cornerRadius = 6.0;
+    label.layer.masksToBounds = YES;
+    label.userInteractionEnabled = NO;
+    label.hidden = YES;
+    [self addSubview:label];
+    self.statusLabel = label;
+}
+
+- (void)layoutStatusLabel {
+    UILabel *label = self.statusLabel;
+    if (!label || label.hidden) return;
+
+    CGFloat maxWidth = MAX(140.0, self.bounds.size.width - 24.0);
+    CGSize fit = [label sizeThatFits:CGSizeMake(maxWidth - 16.0, CGFLOAT_MAX)];
+    CGFloat width = MIN(maxWidth, ceil(fit.width) + 16.0);
+    CGFloat height = ceil(fit.height) + 10.0;
+    label.frame = CGRectMake(12.0, 12.0, width, height);
+}
+
+- (void)updateStatusText:(NSString *)text {
+    if (text == nil) text = @"";
+    if (text.length == 0 && self.statusText.length == 0) return;
+    if (self.statusText != nil && [self.statusText isEqualToString:text]) return;
+
+    self.statusText = text;
+    if (text.length == 0) {
+        self.statusLabel.hidden = YES;
+        NSLog(@"[Flork] status: ESP boxes active");
+        return;
+    }
+
+    [self ensureStatusLabel];
+    self.statusLabel.text = text;
+    self.statusLabel.hidden = NO;
+    [self layoutStatusLabel];
+    [self bringSubviewToFront:self.statusLabel];
+    NSLog(@"[Flork] status: %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
+}
+
+#pragma mark - ESP
+
 - (void)update_data
 {
-    NSLog(@"[Flork] offsets 1.135.1");
+    static dispatch_once_t markerOnce;
+    dispatch_once(&markerOnce, ^{
+        NSLog(@"[Flork] offsets 1.135.1");
+    });
+
     CFTimeInterval t = CACurrentMediaTime();
     CGSize size = self.bounds.size;
-    
-    const NSInteger boxCount = 10;
-    const CGFloat baseWidth = 60.0;
-    const CGFloat baseHeight = 120.0;
+    CGFloat viewWidth = size.width;
+    CGFloat viewHeight = size.height;
 
-    NSMutableArray<NSValue *> *boxesMutable = [NSMutableArray arrayWithCapacity:boxCount];
+    NSMutableArray<NSValue *> *boxesMutable = [NSMutableArray arrayWithCapacity:16];
     int countObject = 0;
 
     static CFTimeInterval lastTargetCheck = 0;
@@ -123,19 +180,45 @@ uint64_t Moudule_Base = 0;
             }
         }
     }
-    if (!isVaildPtr((long)Moudule_Base)) return;
+    if (!isVaildPtr((long)Moudule_Base)) {
+        char targetStatus[256] = {0};
+        ESPGetTargetStatusText(targetStatus, sizeof(targetStatus));
+        [self updateStatusText:[NSString stringWithUTF8String:targetStatus]];
+        return;
+    }
 
     uint64_t matchGame = getMatchGame(Moudule_Base);
-    if (!isVaildPtr((long)matchGame)) return;
+    if (!isVaildPtr((long)matchGame)) {
+        char targetStatus[256] = {0};
+        ESPGetTargetStatusText(targetStatus, sizeof(targetStatus));
+        NSString *target = [NSString stringWithUTF8String:targetStatus] ?: @"HUD active";
+        NSString *detail = @"Resolving GameFacade...";
+        if (ESPIsGameFacadeScanInProgress()) {
+            detail = @"Searching GameFacade (background scan)...";
+        } else if (ESPIsGameFacadeConfirmed()) {
+            detail = @"GameFacade ok; waiting for a match...";
+        }
+        [self updateStatusText:[NSString stringWithFormat:@"%@\n%@", target, detail]];
+        return;
+    }
 
     uint64_t camera = CameraMain(matchGame);
-    if (!isVaildPtr((long)camera)) return;
+    if (!isVaildPtr((long)camera)) {
+        [self updateStatusText:@"In match\nWaiting for camera..."];
+        return;
+    }
 
     uint64_t match = getMatch(matchGame);
-    if (!isVaildPtr(match)) return;
+    if (!isVaildPtr((long)match)) {
+        [self updateStatusText:@"In match\nWaiting for match object..."];
+        return;
+    }
 
     uint64_t myPawnObject = getLocalPlayer(match);
-    if (!isVaildPtr(myPawnObject)) return;
+    if (!isVaildPtr((long)myPawnObject)) {
+        [self updateStatusText:@"In match\nWaiting for local player..."];
+        return;
+    }
     
     uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x3F0);
     Vector3 myLocation = getPositionExt(mainCameraTransform);
@@ -161,7 +244,10 @@ uint64_t Moudule_Base = 0;
         coutValue = count;
         break;
     }
-    if (listOffset == 0) return;
+    if (listOffset == 0) {
+        [self updateStatusText:@"In match\nPlayer list not found (tried 0x158, 0x160, 0x570)"];
+        return;
+    }
     if (listOffset != lastListOffset) {
         lastListOffset = listOffset;
         NSLog(@"[Flork] player list offset 0x%x", listOffset);
@@ -169,46 +255,68 @@ uint64_t Moudule_Base = 0;
     
     float *matrix = GetViewMatrix(camera);
 
-    for (int i = 0; i < coutValue; i++) {
-        uint64_t PawnObject = ReadAddr<uint64_t>(tValue + 0x20 + 8 * i);
-        if (!isVaildPtr(PawnObject)) continue;
+    if (viewWidth > 0 && viewHeight > 0) {
+        for (int i = 0; i < coutValue; i++) {
+            uint64_t PawnObject = ReadAddr<uint64_t>(tValue + 0x20 + 8 * i);
+            if (!isVaildPtr(PawnObject)) continue;
 
-        bool isLocalTeam = isLocalTeamMate(myPawnObject, PawnObject);
-        if (isLocalTeam) continue;
-        
-        NSString *Name = GetNickName(PawnObject);
-        if (Name.length == 0) continue;
+            bool isLocalTeam = isLocalTeamMate(myPawnObject, PawnObject);
+            if (isLocalTeam) continue;
+            
+            NSString *Name = GetNickName(PawnObject);
+            if (Name.length == 0) continue;
 
-        int CurHP = get_CurHP(PawnObject);
-        int MaxHP = get_MaxHP(PawnObject);
+            int CurHP = get_CurHP(PawnObject);
+            int MaxHP = get_MaxHP(PawnObject);
+            (void)CurHP;
+            (void)MaxHP;
 
-        Vector3 HeadLocation     = getPositionExt(getHead(PawnObject));
-        HeadLocation.y           += 0.2f;
+            Vector3 HeadLocation     = getPositionExt(getHead(PawnObject));
+            HeadLocation.y           += 0.2f;
 
-        Vector3 RightToePos      = getPositionExt(getRightToeNode(PawnObject));
-        
-        Vector3 w2sHeadLocation  = WorldToScreen(HeadLocation, matrix, sWidth, sHeight);
-        Vector3 w2sRightToePos   = WorldToScreen(RightToePos, matrix, sWidth, sHeight);
-        
-        float dis = Vector3::Distance(myLocation, HeadLocation);
-        if (dis > 220.0f) continue;
-        
-        countObject++;
+            Vector3 RightToePos      = getPositionExt(getRightToeNode(PawnObject));
+            
+            Vector3 w2sHeadLocation  = WorldToScreen(HeadLocation, matrix, viewWidth, viewHeight);
+            Vector3 w2sRightToePos   = WorldToScreen(RightToePos, matrix, viewWidth, viewHeight);
 
-        float boxHeight = abs(w2sHeadLocation.y - w2sRightToePos.y);
-        float boxWidth = boxHeight * 0.5f;
-        float x = w2sHeadLocation.x - boxWidth * 0.5f;
-        float y = w2sHeadLocation.y;
-        CGRect box = CGRectMake(x, y, boxWidth, boxHeight);
+            if (!std::isfinite(w2sHeadLocation.x) || !std::isfinite(w2sHeadLocation.y) ||
+                !std::isfinite(w2sRightToePos.x) || !std::isfinite(w2sRightToePos.y)) {
+                continue;
+            }
+            
+            float dis = Vector3::Distance(myLocation, HeadLocation);
+            if (!std::isfinite(dis) || dis > 220.0f) continue;
 
-        ESPBox espBox;
-        espBox.pos.x = x;
-        espBox.pos.y = y;
-        espBox.width = boxWidth;
-        espBox.height = boxHeight;
-        
-        NSValue *val = [NSValue valueWithBytes:&espBox objCType:@encode(ESPBox)];
-        [boxesMutable addObject:val];
+            float boxHeight = fabsf(w2sHeadLocation.y - w2sRightToePos.y);
+            float boxWidth = boxHeight * 0.5f;
+            if (!std::isfinite(boxHeight) || boxHeight < 2.0f || boxHeight > viewHeight * 4.0f) continue;
+
+            float x = w2sHeadLocation.x - boxWidth * 0.5f;
+            float y = w2sHeadLocation.y;
+            if (!std::isfinite(x) || !std::isfinite(y)) continue;
+            
+            countObject++;
+
+            ESPBox espBox;
+            espBox.pos.x = x;
+            espBox.pos.y = y;
+            espBox.pos.z = 0.0f;
+            espBox.width = boxWidth;
+            espBox.height = boxHeight;
+            
+            NSValue *val = [NSValue valueWithBytes:&espBox objCType:@encode(ESPBox)];
+            [boxesMutable addObject:val];
+        }
+    }
+
+    if (countObject == 0) {
+        if (coutValue <= 0) {
+            [self updateStatusText:@"In match\nNo players in list yet"];
+        } else {
+            [self updateStatusText:[NSString stringWithFormat:@"In match\n%d players in list; none drawable yet (bones/names/distance)", coutValue]];
+        }
+    } else {
+        [self updateStatusText:@""];
     }
 
     static int lastCountObject = -1;
