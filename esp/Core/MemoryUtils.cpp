@@ -8,6 +8,7 @@
 #include <mach-o/fat.h>
 #include <os/log.h>
 #include <atomic>
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -15,12 +16,20 @@
 #include <string.h>
 #include <time.h>
 
+// Private libproc API (not in the public SDK headers). Available on iOS since
+// iOS 2.0 and used here to identify the game by its .app bundle path.
+extern "C" int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+
 static std::atomic<uint64_t> gTargetGeneration(0);
 static pid_t gTargetPid = -1;
 static uint64_t gUnityFrameworkBase = 0;
 static time_t gLastTargetGoneLog = 0;
 static time_t gLastAttachFailLog = 0;
 static time_t gLastImageMissLog = 0;
+static std::atomic<int> gProcScanCount(0);
+static std::atomic<int> gProcScanErrno(0);
+static char gRunningAppsText[160] = {0};
+static pid_t gLastLoggedGamePid = -1;
 
 enum ESPTargetStatus {
     ESPTargetWaitingForGame = 0,
@@ -39,9 +48,19 @@ void ESPGetTargetStatusText(char *buffer, size_t size)
 
     int status = gTargetStatus.load();
     switch (status) {
-        case ESPTargetWaitingForGame:
-            snprintf(buffer, size, "HUD active\nWaiting for Free Fire...");
+        case ESPTargetWaitingForGame: {
+            int scanErr = gProcScanErrno.load();
+            int scanCount = gProcScanCount.load();
+            if (scanErr != 0) {
+                snprintf(buffer, size, "HUD active\nWaiting for Free Fire...\n(proc scan failed: errno=%d)", scanErr);
+            } else if (gRunningAppsText[0] != '\0') {
+                snprintf(buffer, size, "HUD active\nWaiting for Free Fire...\nRunning apps: %.110s\n(scanned %d processes)",
+                         gRunningAppsText, scanCount);
+            } else {
+                snprintf(buffer, size, "HUD active\nWaiting for Free Fire...\n(scanned %d processes)", scanCount);
+            }
             break;
+        }
         case ESPTargetAttachFailed:
             snprintf(buffer, size, "HUD active\ntask_for_pid(%d) failed (kr=%d).\nTrollStore install required.",
                      gAttachedPid.load(), gLastAttachKr.load());
@@ -223,42 +242,147 @@ static uint64_t ESPFindUnityFrameworkImage(void)
     return 0;
 }
 
+static void ESPLowerCopy(const char *src, char *dst, size_t dstSize)
+{
+    if (dst == NULL || dstSize == 0) return;
+    size_t i = 0;
+    if (src != NULL) {
+        for (; src[i] != '\0' && i + 1 < dstSize; i++) {
+            dst[i] = (char)tolower((unsigned char)src[i]);
+        }
+    }
+    dst[i] = '\0';
+}
+
+static bool ESPGameNameMatch(const char *text, const char *wantedLower)
+{
+    if (text == NULL || text[0] == '\0') return false;
+    char lower[1024];
+    ESPLowerCopy(text, lower, sizeof(lower));
+    if (wantedLower != NULL && wantedLower[0] != '\0' && strstr(lower, wantedLower) != NULL) return true;
+    if (strstr(lower, "freefire") != NULL) return true;
+    if (strstr(lower, "free fire") != NULL) return true;
+    if (strstr(lower, "garena") != NULL && strstr(lower, "fire") != NULL) return true;
+    return false;
+}
+
+static void ESPAppendRunningApp(char *list, size_t listSize, size_t *listLen, const char *path)
+{
+    if (list == NULL || listLen == NULL || path == NULL) return;
+    const char *appDot = strstr(path, ".app/");
+    if (appDot == NULL) return;
+
+    const char *start = appDot;
+    while (start > path && *(start - 1) != '/') start--;
+    size_t nameLen = (size_t)(appDot - start);
+    if (nameLen == 0 || nameLen > 24) return;
+
+    char name[32] = {0};
+    memcpy(name, start, nameLen);
+    name[nameLen] = '\0';
+    if (strstr(list, name) != NULL) return;
+
+    size_t currentLen = *listLen;
+    size_t needed = nameLen + (currentLen > 0 ? 1 : 0);
+    if (currentLen + needed + 1 >= listSize) return;
+    if (currentLen > 0) list[currentLen++] = ',';
+    memcpy(list + currentLen, name, nameLen);
+    currentLen += nameLen;
+    list[currentLen] = '\0';
+    *listLen = currentLen;
+}
+
 pid_t GetGameProcesspid(char* GameProcessName) {
+    char wantedLower[64] = {0};
+    if (GameProcessName != NULL) {
+        ESPLowerCopy(GameProcessName, wantedLower, sizeof(wantedLower));
+    }
+
     size_t length = 0;
     static const int name[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    errno = 0;
     int err = sysctl((int *)name, (sizeof(name) / sizeof(*name)) - 1, NULL, &length, NULL, 0);
-    
-    if (err == -1) {
-        err = errno;
+    if (err != 0) {
+        gProcScanErrno.store(errno);
+        gProcScanCount.store(0);
+        return -1;
     }
-    
-    if (err == 0) {
-        struct kinfo_proc *procBuffer = (struct kinfo_proc *)malloc(length);
-        if (procBuffer == NULL) {
-            return -1;
-        }
-        
-        err = sysctl((int *)name, (sizeof(name) / sizeof(*name)) - 1, procBuffer, &length, NULL, 0);
-        if (err == -1) {
-            err = errno;
-            free(procBuffer);
-            return -1;
-        }
-        
-        int count = (int)length / sizeof(struct kinfo_proc);
-        for (int i = 0; i < count; ++i) {
-            const char *procname = procBuffer[i].kp_proc.p_comm;
-            pid_t pid = procBuffer[i].kp_proc.p_pid;
-            
-            if (strstr(procname, GameProcessName)) {
-                free(procBuffer);
-                return pid;
-            }
-        }
-        
+
+    struct kinfo_proc *procBuffer = (struct kinfo_proc *)malloc(length);
+    if (procBuffer == NULL) {
+        gProcScanErrno.store(ENOMEM);
+        return -1;
+    }
+
+    errno = 0;
+    err = sysctl((int *)name, (sizeof(name) / sizeof(*name)) - 1, procBuffer, &length, NULL, 0);
+    if (err != 0) {
+        gProcScanErrno.store(errno);
+        gProcScanCount.store(0);
         free(procBuffer);
+        return -1;
     }
-    
+    gProcScanErrno.store(0);
+
+    int count = (int)length / sizeof(struct kinfo_proc);
+    gProcScanCount.store(count);
+
+    pid_t commPid = -1;
+    pid_t pathPid = -1;
+    char matchedComm[32] = {0};
+    char matchedPath[256] = {0};
+    char runningApps[160] = {0};
+    size_t runningAppsLen = 0;
+    pid_t selfPid = getpid();
+
+    for (int i = 0; i < count; ++i) {
+        const char *procname = procBuffer[i].kp_proc.p_comm;
+        pid_t pid = procBuffer[i].kp_proc.p_pid;
+        if (pid <= 0 || pid == selfPid) continue;
+
+        char path[4096] = {0};
+        int pathLen = proc_pidpath(pid, path, sizeof(path) - 1);
+        bool isAppContainer = (pathLen > 0 && strstr(path, "/Bundle/Application/") != NULL);
+        if (isAppContainer) {
+            ESPAppendRunningApp(runningApps, sizeof(runningApps), &runningAppsLen, path);
+        }
+
+        bool commMatch = ESPGameNameMatch(procname, wantedLower);
+        bool pathMatch = isAppContainer && ESPGameNameMatch(path, wantedLower);
+
+        if (commMatch && commPid < 0) {
+            commPid = pid;
+            strncpy(matchedComm, procname, sizeof(matchedComm) - 1);
+            strncpy(matchedPath, path, sizeof(matchedPath) - 1);
+        } else if (pathMatch && pathPid < 0) {
+            pathPid = pid;
+            if (matchedComm[0] == '\0') strncpy(matchedComm, procname, sizeof(matchedComm) - 1);
+            if (matchedPath[0] == '\0') strncpy(matchedPath, path, sizeof(matchedPath) - 1);
+        }
+    }
+
+    free(procBuffer);
+    strncpy(gRunningAppsText, runningApps, sizeof(gRunningAppsText) - 1);
+    gRunningAppsText[sizeof(gRunningAppsText) - 1] = '\0';
+
+    pid_t found = commPid > 0 ? commPid : pathPid;
+    if (found > 0) {
+        if (found != gLastLoggedGamePid) {
+            gLastLoggedGamePid = found;
+            ESPLog("[Flork] game process matched pid=%d comm=%s path=%s",
+                   found, matchedComm[0] ? matchedComm : "?",
+                   matchedPath[0] ? matchedPath : "?");
+        }
+        return found;
+    }
+
+    static time_t lastNotFoundLog = 0;
+    time_t now = time(NULL);
+    if (now - lastNotFoundLog >= 10) {
+        lastNotFoundLog = now;
+        ESPLog("[Flork] game process not found among %d processes; apps=%s",
+               count, runningApps[0] ? runningApps : "(none)");
+    }
     return -1;
 }
 
@@ -314,7 +438,7 @@ bool ESPEnsureTargetTask(const char *GameProcessName) {
     gTargetStatus.store(ESPTargetScanningImage);
     gUnityFrameworkBase = 0;
     gTargetGeneration.fetch_add(1);
-    ESPLog("[Flork] attached to freefireth pid=%d", pid);
+    ESPLog("[Flork] attached to game pid=%d", pid);
     return true;
 }
 
