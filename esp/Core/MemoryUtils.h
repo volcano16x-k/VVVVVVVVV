@@ -3,6 +3,8 @@
 
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#include <stdint.h>
+#include <stddef.h>
 #include <string>
 
 #pragma mark - Get PID
@@ -25,8 +27,24 @@ pid_t GetGameProcesspid(char* GameProcessName);
 vm_map_offset_t GetGameModule_Base(char* GameProcessName);
 bool _read(long addr, void *buffer, int len);
 
+// Attaches to the target process (or re-attaches after a restart). Returns false
+// while the game is not running.
+bool ESPEnsureTargetTask(const char *GameProcessName);
+
+// Incremented whenever the target task is replaced. Cached offsets are only
+// valid for one generation.
+uint64_t ESPGetTargetGeneration(void);
+
+// Raw target-process reads. Unlike _read(), these do not enforce isVaildPtr so
+// Mach-O headers and segment ranges can be inspected safely.
+bool ESPReadRaw(uint64_t addr, void *buffer, size_t len);
+
+// Returns readable non-__TEXT segment ranges of the loaded Mach-O image at
+// imageBase (normally the UnityFramework image).
+size_t ESPGetImageDataRanges(uint64_t imageBase, uint64_t *outAddrs, uint64_t *outSizes, size_t maxRanges);
+
 template<typename T> T ReadAddr(long address) {
-    T data;
+    T data = T();
     _read(address, reinterpret_cast<void *>(&data), sizeof(T));
     return data;
 }

@@ -29,8 +29,9 @@ BOOL IsHUDEnabled(void)
     if (pidString)
     {
         pid_t pid = (pid_t)[pidString intValue];
+        if (pid <= 0) return false;
         int killed = kill(pid, 0);
-        return killed != 0;
+        return killed == 0;
     }
     else return false;
 }

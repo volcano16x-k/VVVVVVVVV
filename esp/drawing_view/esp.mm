@@ -10,7 +10,7 @@
 @property (nonatomic, strong) NSArray<NSValue *> *boxesData;
 @end
 
-uint64_t Moudule_Base = -1;
+uint64_t Moudule_Base = 0;
 
 @implementation ESP_View
 
@@ -20,11 +20,6 @@ uint64_t Moudule_Base = -1;
     if (self) {
         self.layers = [NSMutableArray array];
         self.backgroundColor = [UIColor clearColor];
-
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            Moudule_Base = (uint64_t)GetGameModule_Base((char*)"freefireth");
-        });
 
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -115,11 +110,26 @@ uint64_t Moudule_Base = -1;
     NSMutableArray<NSValue *> *boxesMutable = [NSMutableArray arrayWithCapacity:boxCount];
     int countObject = 0;
 
-    if (Moudule_Base == -1) return;
+    static CFTimeInterval lastTargetCheck = 0;
+    if (lastTargetCheck == 0 || t - lastTargetCheck >= 1.0) {
+        lastTargetCheck = t;
+        uint64_t base = (uint64_t)GetGameModule_Base((char*)"freefireth");
+        if (base != Moudule_Base) {
+            Moudule_Base = base;
+            if (base != 0) {
+                NSLog(@"[Flork] game module base 0x%llx", (unsigned long long)base);
+            } else {
+                NSLog(@"[Flork] waiting for freefireth/UnityFramework");
+            }
+        }
+    }
+    if (!isVaildPtr((long)Moudule_Base)) return;
 
     uint64_t matchGame = getMatchGame(Moudule_Base);
+    if (!isVaildPtr((long)matchGame)) return;
+
     uint64_t camera = CameraMain(matchGame);
-    if (!isVaildPtr(camera)) return;
+    if (!isVaildPtr((long)camera)) return;
 
     uint64_t match = getMatch(matchGame);
     if (!isVaildPtr(match)) return;
@@ -130,24 +140,28 @@ uint64_t Moudule_Base = -1;
     uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x3F0);
     Vector3 myLocation = getPositionExt(mainCameraTransform);
     
+    static const int kPlayerListOffsets[] = {0x158, 0x160, 0x570};
     static int lastListOffset = 0;
-    int listOffset = 0x158;
-    uint64_t listObj = ReadAddr<uint64_t>(match + listOffset);
-    if (!isVaildPtr(listObj) || ReadAddr<int>(listObj + 0x18) == 0) {
-        listOffset = 0x160;
-        listObj = ReadAddr<uint64_t>(match + listOffset);
+    int listOffset = 0;
+    uint64_t tValue = 0;
+    int coutValue = 0;
+    for (size_t c = 0; c < sizeof(kPlayerListOffsets) / sizeof(kPlayerListOffsets[0]); c++) {
+        int candidateOffset = kPlayerListOffsets[c];
+        uint64_t listObj = ReadAddr<uint64_t>(match + candidateOffset);
+        if (!isVaildPtr((long)listObj)) continue;
+        int count = ReadAddr<int>(listObj + 0x18);
+        if (count <= 0 || count > 200) continue;
+        uint64_t items = ReadAddr<uint64_t>(listObj + 0x10);
+        if (!isVaildPtr((long)items)) continue;
+        int arrLen = ReadAddr<int>(items + 0x18);
+        if (arrLen <= 0) continue;
+        if (arrLen < count) count = arrLen;
+        listOffset = candidateOffset;
+        tValue = items;
+        coutValue = count;
+        break;
     }
-    if (!isVaildPtr(listObj) || ReadAddr<int>(listObj + 0x18) == 0) {
-        listOffset = 0x570;
-        listObj = ReadAddr<uint64_t>(match + listOffset);
-    }
-    if (!isVaildPtr(listObj)) return;
-    uint64_t tValue = ReadAddr<uint64_t>(listObj + 0x10);
-    if (!isVaildPtr(tValue)) return;
-    int coutValue = ReadAddr<int>(listObj + 0x18);
-    int arrLen = ReadAddr<int>(tValue + 0x18);
-    if (arrLen > 0 && arrLen < coutValue) coutValue = arrLen;
-    if (coutValue <= 0 || coutValue > 200) return;
+    if (listOffset == 0) return;
     if (listOffset != lastListOffset) {
         lastListOffset = listOffset;
         NSLog(@"[Flork] player list offset 0x%x", listOffset);
@@ -197,7 +211,11 @@ uint64_t Moudule_Base = -1;
         [boxesMutable addObject:val];
     }
 
-    NSLog(@"[Flork] Count: %d", countObject);
+    static int lastCountObject = -1;
+    if (countObject != lastCountObject) {
+        lastCountObject = countObject;
+        NSLog(@"[Flork] Count: %d", countObject);
+    }
     
     self.boxes = boxesMutable;
     [self setNeedsDisplay];
