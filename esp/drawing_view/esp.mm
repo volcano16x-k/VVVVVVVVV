@@ -251,6 +251,52 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
     return n;
 }
 
+static int ESPMatrixScore(uint64_t addr)
+{
+    float m[16];
+    if (!_read(addr, m, sizeof(m))) return 0;
+    for (int i = 0; i < 16; i++) if (!std::isfinite(m[i])) return 0;
+    int score = 0;
+    if (fabsf(m[11] + 1.0f) < 0.01f) score += 3;                            // perspective
+    if (fabsf(m[11]) < 1e-3f && fabsf(m[15] - 1.0f) < 1e-3f) score += 3;    // ortho
+    if (fabsf(m[15]) < 1e-3f) score += 2;
+    if (fabsf(m[0]) > 1e-6f) score += 1;
+    if (fabsf(m[5]) > 1e-6f) score += 1;
+    if (fabsf(m[14]) > 1e-6f) score += 1;
+    return (score >= 6) ? score : 0;
+}
+
+static float gMatrixBuf[16];
+static uint64_t gMatBaseOff = 0, gMatOff = 0;
+static bool gMatCacheValid = false;
+
+static float *ESPResolveViewMatrix(uint64_t cameraMain, uint64_t *outOff, bool *outValid)
+{
+    *outValid = false;
+    if (gMatCacheValid && gMatBaseOff && gMatOff) {
+        uint64_t b = ReadAddr<uint64_t>(cameraMain + gMatBaseOff);
+        if (isVaildPtr((long)b) && ESPMatrixScore(b + gMatOff) > 0) {
+            _read(b + gMatOff, gMatrixBuf, sizeof(gMatrixBuf));
+            *outOff = gMatOff; *outValid = true;
+            return gMatrixBuf;
+        }
+    }
+    for (uint64_t bo = 0x8; bo <= 0x500; bo += 8) {
+        uint64_t b = ReadAddr<uint64_t>(cameraMain + bo);
+        if (!isVaildPtr((long)b)) continue;
+        for (uint64_t mo = 0; mo <= 0x900; mo += 4) {
+            if (ESPMatrixScore(b + mo) > 0) {
+                gMatBaseOff = bo; gMatOff = mo; gMatCacheValid = true;
+                _read(b + mo, gMatrixBuf, sizeof(gMatrixBuf));
+                NSLog(@"[Flork] MATRIX resolved base=0x%llx off=0x%llx", bo, mo);
+                *outOff = mo; *outValid = true;
+                return gMatrixBuf;
+            }
+        }
+    }
+    return NULL;
+}
+
 - (void)update_data
 {
     static dispatch_once_t markerOnce;
@@ -405,29 +451,29 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
 
     uint64_t camMatrixOffset = 0;
     bool camMatrixValid = false;
-    float *matrix = GetViewMatrixEx(camera, &camMatrixOffset, &camMatrixValid);
-    if (!camMatrixValid) {
-        float *legacy = GetViewMatrix(camera);
-        if (legacy) {
-            matrix = legacy;
-            NSLog(@"[Flork] camMatrix invalid, using legacy GetViewMatrix");
-        }
-        static bool loggedBadMatrix = false;
-        if (!loggedBadMatrix) {
-            loggedBadMatrix = true;
-            NSLog(@"[Flork] matrix INVALID raw[0]=%.4f [5]=%.4f [10]=%.4f [15]=%.4f",
-                  matrix ? matrix[0] : 0, matrix ? matrix[5] : 0,
-                  matrix ? matrix[10] : 0, matrix ? matrix[15] : 0);
-        }
+    float *matrix = ESPResolveViewMatrix(camera, &camMatrixOffset, &camMatrixValid);
+    if (!matrix) {
+        matrix = GetViewMatrixEx(camera, &camMatrixOffset, &camMatrixValid);
+        NSLog(@"[Flork] scan failed, GetViewMatrixEx off=0x%llx valid=%d",
+              (unsigned long long)camMatrixOffset, camMatrixValid ? 1 : 0);
+    }
+    if (!camMatrixValid || !matrix) {
+        [self updateStatusText:[NSString stringWithFormat:
+            @"In match\ncamera 0x%llx, no view matrix\nplayers=%d",
+            (unsigned long long)camera, coutValue]];
+        return;
     }
     static uint64_t lastMatrixOffset = 0;
-    static bool lastMatrixValid = false;
-    if (camMatrixOffset != lastMatrixOffset || camMatrixValid != lastMatrixValid) {
+    if (camMatrixOffset != lastMatrixOffset) {
         lastMatrixOffset = camMatrixOffset;
-        lastMatrixValid = camMatrixValid;
-        NSLog(@"[Flork] view matrix %s offset=0x%llx valid=%d",
-              camMatrixValid ? "ready" : "MISSING",
-              (unsigned long long)camMatrixOffset, camMatrixValid ? 1 : 0);
+        NSLog(@"[Flork] matrix offset=0x%llx", (unsigned long long)camMatrixOffset);
+    }
+
+    static bool loggedMatrix = false;
+    if (!loggedMatrix) {
+        loggedMatrix = true;
+        NSLog(@"[Flork] matrix sample [0]=%.3f [5]=%.3f [11]=%.3f [14]=%.3f [15]=%.3f",
+              matrix[0], matrix[5], matrix[11], matrix[14], matrix[15]);
     }
 
     if (!ESPIsBoneResolved()) {
