@@ -199,6 +199,39 @@ uint64_t Moudule_Base = 0;
 
 #pragma mark - ESP
 
+static bool ESPBruteForceBones(uint64_t player, Vector3 *headOut, Vector3 *toeOut)
+{
+    static const int kCand[] = {
+        0x6A0,0x6A8,0x6B0,0x6B8,0x6C0,0x6C8,0x6D0,0x6D8,0x6E0,0x6E8,
+        0x6F0,0x6F8,0x700,0x710,0x718,0x720,0x728,0x730,0x738,
+        0x9F0,0x9F8,0xA00,0xA08,0xA10,0xA18,0xA20,
+        0x2150,0x2158,0x2160,0x2168,0x2170,0x2178,0x2180,0x2188,0x2190
+    };
+    static const int kN = (int)(sizeof(kCand)/sizeof(int));
+    float bestSpan = 0.0f, bestY = -1e9f, worstY = 1e9f;
+    Vector3 bestHead, bestToe;
+    bool got = false;
+    for (int i = 0; i < kN; i++) {
+        uint64_t node = ReadAddr<uint64_t>(player + kCand[i]);
+        if (!isVaildPtr((long)node)) continue;
+        uint64_t tr = getTransNode(node);
+        if (!isVaildPtr((long)tr)) continue;
+        Vector3 p;
+        if (!ESPGetTransformPositionDiag(tr, &p, NULL)) continue;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        if (fabsf(p.x) > 100000.0f || fabsf(p.y) > 100000.0f || fabsf(p.z) > 100000.0f) continue;
+        if (p.y > bestY) { bestY = p.y; bestHead = p; }
+        if (p.y < worstY) { worstY = p.y; bestToe = p; }
+        got = true;
+    }
+    if (!got) return false;
+    bestSpan = bestY - worstY;
+    if (bestSpan < 0.5f || bestSpan > 4.0f) return false;
+    *headOut = bestHead;
+    *toeOut = bestToe;
+    return true;
+}
+
 static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
 {
     static const uint64_t kOffs[] = { 0x158, 0x160, 0x570 };
@@ -373,6 +406,20 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
     uint64_t camMatrixOffset = 0;
     bool camMatrixValid = false;
     float *matrix = GetViewMatrixEx(camera, &camMatrixOffset, &camMatrixValid);
+    if (!camMatrixValid) {
+        float *legacy = GetViewMatrix(camera);
+        if (legacy) {
+            matrix = legacy;
+            NSLog(@"[Flork] camMatrix invalid, using legacy GetViewMatrix");
+        }
+        static bool loggedBadMatrix = false;
+        if (!loggedBadMatrix) {
+            loggedBadMatrix = true;
+            NSLog(@"[Flork] matrix INVALID raw[0]=%.4f [5]=%.4f [10]=%.4f [15]=%.4f",
+                  matrix ? matrix[0] : 0, matrix ? matrix[5] : 0,
+                  matrix ? matrix[10] : 0, matrix ? matrix[15] : 0);
+        }
+    }
     static uint64_t lastMatrixOffset = 0;
     static bool lastMatrixValid = false;
     if (camMatrixOffset != lastMatrixOffset || camMatrixValid != lastMatrixValid) {
@@ -457,17 +504,31 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
 
             int headOff = 0, toeOff = 0;
             ESPGetResolvedBoneOffsets(&headOff, &toeOff);
-            uint64_t headTransform = getHead(PawnObject);
-            uint64_t toeTransform = getRightToeNode(PawnObject);
-
             Vector3 headWorld, toeWorld;
             ESPTransformDiag headDiag, toeDiag;
             memset(&headDiag, 0, sizeof(headDiag));
             memset(&toeDiag, 0, sizeof(toeDiag));
-            bool headChain = isVaildPtr((long)headTransform) &&
-                             ESPGetTransformPositionDiag(headTransform, &headWorld, &headDiag);
-            bool toeChain = isVaildPtr((long)toeTransform) &&
-                            ESPGetTransformPositionDiag(toeTransform, &toeWorld, &toeDiag);
+            bool headChain = false;
+            bool toeChain = false;
+
+            uint64_t headTransform = getHead(PawnObject);
+            uint64_t toeTransform = getRightToeNode(PawnObject);
+            if (!isVaildPtr((long)headTransform) || !isVaildPtr((long)toeTransform)) {
+                Vector3 bh, bt;
+                if (ESPBruteForceBones(PawnObject, &bh, &bt)) {
+                    headWorld = bh;
+                    toeWorld = bt;
+                    headChain = toeChain = true;
+                }
+            }
+            if (!headChain) {
+                headChain = isVaildPtr((long)headTransform) &&
+                            ESPGetTransformPositionDiag(headTransform, &headWorld, &headDiag);
+            }
+            if (!toeChain) {
+                toeChain = isVaildPtr((long)toeTransform) &&
+                           ESPGetTransformPositionDiag(toeTransform, &toeWorld, &toeDiag);
+            }
             if (!headChain) headWorld = Vector3();
             if (!toeChain) toeWorld = Vector3();
             bool headPosOk = headChain &&
@@ -480,6 +541,12 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
                 fabsf(toeWorld.x) <= 100000.0f && fabsf(toeWorld.y) <= 100000.0f &&
                 fabsf(toeWorld.z) <= 100000.0f &&
                 (fabsf(toeWorld.x) + fabsf(toeWorld.y) + fabsf(toeWorld.z)) >= 0.001f;
+
+            if (!toePosOk && headPosOk) {
+                toeWorld = headWorld;
+                toeWorld.y -= 1.75f;
+                toePosOk = toeChain = true;
+            }
 
             Vector3 headForScreen = headPosOk ? headWorld : Vector3();
             if (headPosOk) headForScreen.y += 0.2f;
@@ -507,10 +574,10 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
             if (teamSkip) {
                 teamSkips++;
                 reason = "team";
-            } else if (!isVaildPtr((long)headTransform)) {
+            } else if (!isVaildPtr((long)headTransform) && !headPosOk) {
                 headNodeFails++;
                 reason = "headNode";
-            } else if (!isVaildPtr((long)toeTransform)) {
+            } else if (!isVaildPtr((long)toeTransform) && !toePosOk) {
                 toeNodeFails++;
                 reason = "toeNode";
             } else if (!headPosOk) {
@@ -530,7 +597,7 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
                 reason = "boxHeight";
             }
 
-            bool logThis = detailDue && !relaxed && loggedPlayers < 3;
+            bool logThis = detailDue && (relaxed || pass == 0) && loggedPlayers < 3;
             if (logThis) {
                 loggedPlayers++;
                 NSLog(@"[Flork] p[%d] ptr=0x%llx reason=%s teamF=%d teamSkip=%d "
@@ -576,8 +643,9 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
 
     if (countObject == 0) {
         [self updateStatusText:[NSString stringWithFormat:
-            @"In match\n%d found, 0 boxes (cam=0x%llx %s, myLoc=%s, teamF=%d, name0=%d)\n"
+            @"In match\nview=%.0fx%.0f bones=%d\n%d found, 0 boxes (cam=0x%llx %s, myLoc=%s, teamF=%d, name0=%d)\n"
             @"skip: self=%d inv=%d team=%d headNode=%d toeNode=%d headPos=%d toePos=%d w2s=%d dist=%d h=%d",
+            viewWidth, viewHeight, ESPIsBoneResolved() ? 1 : 0,
             coutValue, (unsigned long long)camMatrixOffset,
             camMatrixValid ? "ok" : "INVALID",
             myLocationValid ? "ok" : "bad",
