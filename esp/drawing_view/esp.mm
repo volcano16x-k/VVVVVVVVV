@@ -252,132 +252,647 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
     return n;
 }
 
-static int ESPViewMatrixScore(uint64_t addr)
-{
-    float m[16];
-    if (!_read(addr, m, sizeof(m))) return 0;
-    for (int i = 0; i < 16; i++) if (!std::isfinite(m[i])) return 0;
-    int s = 0;
-    if (fabsf(m[15] - 1.0f) < 1e-3f) s += 3;
-    if (fabsf(m[3]) < 1e-4f) s++;
-    if (fabsf(m[7]) < 1e-4f) s++;
-    if (fabsf(m[11]) < 1e-4f) s++;
-    if (fabsf(m[0]) > 1e-6f) s++;
-    if (fabsf(m[5]) > 1e-6f) s++;
-    if (fabsf(m[10]) > 1e-6f) s++;
-    return (s >= 7) ? s : 0;
-}
+#define ESP_MAT_CAND_MAX 16
+#define ESP_MAT_SCAN_MAX 0x2000
 
-static int ESPFindViewMatrixIn(uint64_t base, uint64_t *outOff)
+static bool ESPMatFinite(const float m[16])
 {
-    for (uint64_t o = 0; o <= 0x3000; o += 4) {
-        if (ESPViewMatrixScore(base + o) > 0) { *outOff = o; return 1; }
+    for (int i = 0; i < 16; i++) {
+        if (!std::isfinite(m[i]) || fabsf(m[i]) > 1000000.0f) return false;
     }
-    return 0;
+    return true;
 }
 
-static int ESPMatrixScore(uint64_t addr)
+static float ESPMatDet3(const float m[16])
 {
-    float m[16];
-    if (!_read(addr, m, sizeof(m))) return 0;
-    for (int i = 0; i < 16; i++) if (!std::isfinite(m[i])) return 0;
-    int score = 0;
-    if (fabsf(m[11] + 1.0f) < 0.01f) score += 3;                            // perspective
-    if (fabsf(m[11]) < 1e-3f && fabsf(m[15] - 1.0f) < 1e-3f) score += 3;    // ortho
-    if (fabsf(m[15]) < 1e-3f) score += 2;
-    if (fabsf(m[0]) > 1e-6f) score += 1;
-    if (fabsf(m[5]) > 1e-6f) score += 1;
-    if (fabsf(m[14]) > 1e-6f) score += 1;
-    return (score >= 6) ? score : 0;
+    return m[0] * (m[5] * m[10] - m[9] * m[6])
+         - m[4] * (m[1] * m[10] - m[9] * m[2])
+         + m[8] * (m[1] * m[6] - m[5] * m[2]);
+}
+
+// Column-major 3x3 orthonormal columns + affine bottom row [0,0,0,1].
+// Unity worldToCameraMatrix has det = -1 (z flipped); cameraToWorld has det = +1.
+static bool ESPLooksLikeAffineOrtho(const float m[16])
+{
+    if (!ESPMatFinite(m)) return false;
+    if (fabsf(m[3]) > 0.002f || fabsf(m[7]) > 0.002f ||
+        fabsf(m[11]) > 0.002f || fabsf(m[15] - 1.0f) > 0.002f) return false;
+    const float n0 = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const float n1 = sqrtf(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const float n2 = sqrtf(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (fabsf(n0 - 1.0f) > 0.03f || fabsf(n1 - 1.0f) > 0.03f ||
+        fabsf(n2 - 1.0f) > 0.03f) return false;
+    const float d01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+    const float d02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+    const float d12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+    if (fabsf(d01) > 0.03f || fabsf(d02) > 0.03f || fabsf(d12) > 0.03f) return false;
+    return true;
+}
+
+// Standard perspective projection matrix in Unity's column-major layout.
+static bool ESPLooksLikeProjection(const float m[16])
+{
+    if (!ESPMatFinite(m)) return false;
+    if (fabsf(fabsf(m[11]) - 1.0f) > 0.02f) return false;
+    if (fabsf(m[15]) > 0.01f) return false;
+    if (fabsf(m[3]) > 0.01f || fabsf(m[7]) > 0.01f) return false;
+    if (fabsf(m[0]) < 0.001f || fabsf(m[5]) < 0.001f) return false;
+    if (fabsf(m[1]) > 0.01f || fabsf(m[4]) > 0.01f) return false;
+    if (fabsf(m[8]) > 0.01f || fabsf(m[9]) > 0.01f) return false;
+    if (fabsf(m[12]) > 0.2f || fabsf(m[13]) > 0.2f) return false;
+    if (fabsf(m[10]) + fabsf(m[14]) < 0.0001f) return false;
+    return true;
+}
+
+// Combined view-projection matrix: clip.w row (memory m[3], m[7], m[11]) is
+// the unit camera forward vector in world space. This matches WorldToScreen().
+static bool ESPMatrixCanProject(const float m[16])
+{
+    if (!ESPMatFinite(m)) return false;
+    const float l = sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+    if (!(l > 0.8f && l < 1.25f)) return false;
+    int nz = 0;
+    for (int i = 0; i < 16; i++) if (fabsf(m[i]) > 0.000001f) nz++;
+    if (nz < 6) return false;
+    if (fabsf(m[0]) + fabsf(m[1]) + fabsf(m[4]) + fabsf(m[5]) < 0.0001f) return false;
+    return true;
+}
+
+static bool ESPLooksLikeCombinedVP(const float m[16])
+{
+    if (!ESPMatrixCanProject(m)) return false;
+    if (ESPLooksLikeProjection(m)) return false;
+    return true;
+}
+
+static void ESPMultiply4x4(const float a[16], const float b[16], float out[16])
+{
+    float t[16];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+            t[c * 4 + r] = s;
+        }
+    }
+    memcpy(out, t, sizeof(t));
+}
+
+// Generic inverse of an affine orthonormal matrix (column-major).
+static void ESPInvertAffineOrtho(const float m[16], float inv[16])
+{
+    float t[16];
+    memset(t, 0, sizeof(t));
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            t[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    const float tx = m[12], ty = m[13], tz = m[14];
+    for (int r = 0; r < 3; r++) {
+        t[3 * 4 + r] = -(t[0 * 4 + r] * tx + t[1 * 4 + r] * ty + t[2 * 4 + r] * tz);
+    }
+    t[3] = 0.0f; t[7] = 0.0f; t[11] = 0.0f; t[15] = 1.0f;
+    memcpy(inv, t, sizeof(t));
+}
+
+// View variants built from a stored affine matrix:
+//   0 = raw matrix (typically Unity worldToCameraMatrix, det -1)
+//   1 = inverse matrix (D3D-style worldToCamera / cameraToWorld inverse)
+//   2 = inverse with z row negated (Unity worldToCamera from cameraToWorld)
+static void ESPBuildViewVariant(const float rawView[16], int variant, float outView[16])
+{
+    if (variant == 0) {
+        memcpy(outView, rawView, sizeof(float) * 16);
+        return;
+    }
+    ESPInvertAffineOrtho(rawView, outView);
+    if (variant == 2) {
+        for (int col = 0; col < 4; col++) outView[col * 4 + 2] = -outView[col * 4 + 2];
+    }
+}
+
+static bool ESPProjectPointXY(const float m[16], const Vector3 &p,
+                              float viewW, float viewH, float *outX, float *outY)
+{
+    const float w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+    if (!std::isfinite(w) || w <= 0.05f) return false;
+    const float cx = (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) / w;
+    const float cy = (m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) / w;
+    if (!std::isfinite(cx) || !std::isfinite(cy)) return false;
+    if (outX) *outX = (0.5f + 0.5f * cx) * viewW;
+    if (outY) *outY = (0.5f - 0.5f * cy) * viewH;
+    return true;
+}
+
+// Checks that a candidate matrix projects the local player inside a generous
+// on-screen margin. Wrong cameras (UI camera, stale/inverse matrix) reject.
+static bool ESPLocalPointOnScreen(const float m[16], const Vector3 *localPos,
+                                  bool localPosValid, float viewW, float viewH)
+{
+    if (!localPosValid || localPos == NULL) return false;
+    float sx = 0.0f, sy = 0.0f;
+    if (!ESPProjectPointXY(m, *localPos, viewW, viewH, &sx, &sy)) return false;
+    if (viewW <= 0.0f || viewH <= 0.0f) return true;
+    return sx >= -viewW * 0.25f && sx <= viewW * 1.25f &&
+           sy >= -viewH * 0.25f && sy <= viewH * 1.25f;
+}
+
+static bool ESPReadTargetString(uint64_t addr, char *out, size_t outSize)
+{
+    if (out == NULL || outSize == 0) return false;
+    out[0] = '\0';
+    if (!isVaildPtr((long)addr)) return false;
+    const size_t limit = outSize - 1;
+    size_t pos = 0;
+    while (pos < limit) {
+        char chunk[16];
+        size_t want = limit - pos;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+        bool ok = false;
+        while (want >= 1) {
+            if (_read(addr + pos, chunk, (int)want)) { ok = true; break; }
+            want /= 2;
+        }
+        if (!ok) { out[pos] = '\0'; return pos > 0; }
+        for (size_t i = 0; i < want; i++) {
+            const char c = chunk[i];
+            if (c == '\0') { out[pos] = '\0'; return true; }
+            out[pos++] = c;
+            if (pos >= limit) { out[pos] = '\0'; return true; }
+        }
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static void ESPClassStructName(uint64_t klass, char *buf, size_t n)
+{
+    if (buf == NULL || n == 0) return;
+    buf[0] = '\0';
+    if (!isVaildPtr((long)klass)) return;
+    uint64_t np = ReadAddr<uint64_t>(klass + 0x10);
+    if (!isVaildPtr((long)np)) return;
+    if (!ESPReadTargetString(np, buf, n)) buf[0] = '\0';
+}
+
+static void ESPClassNameOf(uint64_t obj, char *buf, size_t n)
+{
+    if (buf == NULL || n == 0) return;
+    buf[0] = '\0';
+    if (!isVaildPtr((long)obj)) return;
+    uint64_t k = ReadAddr<uint64_t>(obj);
+    ESPClassStructName(k, buf, n);
 }
 
 static bool ESPObjectHasClass(uint64_t obj, const char *want)
 {
-    if (!isVaildPtr((long)obj)) return false;
-    uint64_t klass = ReadAddr<uint64_t>(obj);
-    if (!isVaildPtr((long)klass)) return false;
-    uint64_t namePtr = ReadAddr<uint64_t>(klass + 0x10);
-    if (!isVaildPtr((long)namePtr)) return false;
-    char buf[64] = {0};
-    if (!_read(namePtr, buf, sizeof(buf) - 1)) return false;
-    return strcmp(buf, want) == 0;
+    char buf[64];
+    ESPClassNameOf(obj, buf, sizeof(buf));
+    return buf[0] != '\0' && strcmp(buf, want) == 0;
 }
 
 static float gMatrixBuf[16];
-static uint64_t gMatCamObj = 0, gMatOff = 0;
 static bool gMatCacheValid = false;
+static bool gMatPickedWithLocal = false;
 
-static void ESPClassNameOf(uint64_t obj, char *buf, size_t n)
-{
-    buf[0] = 0;
-    if (!isVaildPtr((long)obj)) return;
-    uint64_t k = ReadAddr<uint64_t>(obj);
-    if (!isVaildPtr((long)k)) return;
-    uint64_t np = ReadAddr<uint64_t>(k + 0x10);
-    if (!isVaildPtr((long)np)) return;
-    _read(np, buf, n - 1);
-}
-
+static char gDiagFacadeCls[64] = {0};
 static char gDiagGameCls[64] = {0};
 static char gDiagMatchCls[64] = {0};
 static char gDiagMgrCls[64] = {0};
 static char gDiagMgr20Cls[64] = {0};
 static char gDiagMgr28Cls[64] = {0};
-static int gDiagCamHits = 0, gDiagVpMats = 0, gDiagViewMats = 0, gDiagNatValid = 0;
-static int gDiagViewTries = 0;
+static uint64_t gDiagMgrOff = 0;
+static int gDiagCamHits = 0, gDiagProjMats = 0, gDiagViewMats = 0, gDiagVpMats = 0;
+static int gDiagNatValid = 0, gDiagLocalHit = 0, gDiagMatMode = 0, gDiagViewVariant = 0;
 
-static float *ESPTryCameraObject(uint64_t camObj, const char *tag,
-                                 uint64_t *outOff, bool *outValid)
+static uint64_t gMatCamObj = 0;
+static uint64_t gMatVpOff = 0, gMatViewOff = 0, gMatProjOff = 0;
+static int gMatMode = 0; // 1 = combined VP at native+VpOff, 2 = Projection * View
+static int gMatViewVariant = 0;
+
+typedef struct {
+    uint64_t offs[ESP_MAT_CAND_MAX];
+    int count;
+} ESPMatrixOffsets;
+
+typedef struct {
+    ESPMatrixOffsets vp;
+    ESPMatrixOffsets view;
+    ESPMatrixOffsets proj;
+} ESPNativeMatrixScan;
+
+typedef struct {
+    int mode;
+    int viewVariant;
+    uint64_t vpOff;
+    uint64_t viewOff;
+    uint64_t projOff;
+    uint64_t nat;
+    uint64_t camObj;
+    bool localHit;
+} ESPCameraMatrixPick;
+
+static unsigned int ESPDiagHashU32(unsigned int h, uint64_t v)
 {
-    if (!isVaildPtr((long)camObj)) return NULL;
-    uint64_t nat = ReadAddr<uint64_t>(camObj + 0x10);
-    if (!isVaildPtr((long)nat)) return NULL;
-    gDiagNatValid = 1;
-    for (uint64_t mo = 0; mo <= 0x2000; mo += 4) {
-        if (ESPMatrixScore(nat + mo) > 0 && _read(nat + mo, gMatrixBuf, sizeof(gMatrixBuf))) {
-            gMatCamObj = camObj; gMatOff = mo; gMatCacheValid = true;
-            gDiagVpMats++;
-            NSLog(@"[Flork] MATRIX %s cam=0x%llx nat=0x%llx off=0x%llx",
-                  tag, (unsigned long long)camObj, (unsigned long long)nat,
-                  (unsigned long long)mo);
-            *outOff = mo; *outValid = true;
-            return gMatrixBuf;
+    h ^= (unsigned int)(v & 0xffffffffu); h *= 16777619u;
+    h ^= (unsigned int)(v >> 32); h *= 16777619u;
+    return h;
+}
+
+static unsigned int ESPDiagHashStr(unsigned int h, const char *s)
+{
+    if (s == NULL) return h;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void ESPAddMatrixOffset(ESPMatrixOffsets *list, uint64_t off)
+{
+    for (int i = 0; i < list->count; i++) {
+        const uint64_t d = list->offs[i] > off ? list->offs[i] - off : off - list->offs[i];
+        if (d < 16) return;
+    }
+    if (list->count < ESP_MAT_CAND_MAX) list->offs[list->count++] = off;
+}
+
+static void ESPClassifyNativeMatrix(const float m[16], ESPNativeMatrixScan *scan, uint64_t off)
+{
+    if (ESPLooksLikeProjection(m)) {
+        ESPAddMatrixOffset(&scan->proj, off);
+    } else if (ESPLooksLikeAffineOrtho(m)) {
+        const float det = ESPMatDet3(m);
+        if (fabsf(fabsf(det) - 1.0f) < 0.05f) {
+            ESPAddMatrixOffset(&scan->view, off);
+        }
+    } else if (ESPLooksLikeCombinedVP(m)) {
+        ESPAddMatrixOffset(&scan->vp, off);
+    }
+}
+
+static void ESPScanNativeMatrices(uint64_t nat, ESPNativeMatrixScan *scan)
+{
+    memset(scan, 0, sizeof(*scan));
+    // Batch the scan into 0x400-byte chunks (with a 0x40-byte overlap so a
+    // 16-float matrix starting at the chunk boundary is still contiguous).
+    // One VM read per chunk instead of ~2000 16-byte reads per camera.
+    unsigned char buf[0x440];
+    const uint64_t scanEnd = ESP_MAT_SCAN_MAX + 0x40;
+    for (uint64_t chunk = 0; chunk < scanEnd; chunk += 0x400) {
+        uint64_t want = scanEnd - chunk;
+        if (want > sizeof(buf)) want = sizeof(buf);
+        if (want < 0x40) break;
+        const bool batchOk = _read(nat + chunk, buf, (int)want);
+        const uint64_t lastOff = (chunk + 0x400 <= ESP_MAT_SCAN_MAX) ? (chunk + 0x400) : ESP_MAT_SCAN_MAX;
+        for (uint64_t off = chunk; off <= lastOff; off += 4) {
+            float m[16];
+            if (batchOk) {
+                memcpy(m, buf + (size_t)(off - chunk), sizeof(m));
+            } else if (!_read(nat + off, m, sizeof(m))) {
+                continue;
+            }
+            ESPClassifyNativeMatrix(m, scan, off);
         }
     }
-    if (gDiagViewMats < 4 && gDiagViewTries < 4) {
-        gDiagViewTries++;
-        uint64_t vo = 0;
-        if (ESPFindViewMatrixIn(nat, &vo)) {
-            gDiagViewMats++;
-            NSLog(@"[Flork] VIEW %s cam=0x%llx nat=0x%llx off=0x%llx",
-                  tag, (unsigned long long)camObj, (unsigned long long)nat,
-                  (unsigned long long)vo);
+}
+
+static bool ESPTryCameraObjectMatrix(uint64_t camObj, const char *tag,
+                                     const Vector3 *localPos, bool localPosValid,
+                                     float viewW, float viewH,
+                                     ESPCameraMatrixPick *pick, float outMatrix[16])
+{
+    memset(pick, 0, sizeof(*pick));
+    if (!ESPObjectHasClass(camObj, "Camera")) return false;
+    const uint64_t nat = ReadAddr<uint64_t>(camObj + 0x10);
+    if (!isVaildPtr((long)nat)) return false;
+    pick->camObj = camObj;
+    pick->nat = nat;
+    gDiagNatValid++;
+
+    ESPNativeMatrixScan scan;
+    ESPScanNativeMatrices(nat, &scan);
+    gDiagProjMats += scan.proj.count;
+    gDiagViewMats += scan.view.count;
+    gDiagVpMats += scan.vp.count;
+
+    unsigned int scanHash = 2166136261u;
+    scanHash = ESPDiagHashU32(scanHash, (uint64_t)scan.proj.count);
+    scanHash = ESPDiagHashU32(scanHash, (uint64_t)scan.view.count);
+    scanHash = ESPDiagHashU32(scanHash, (uint64_t)scan.vp.count);
+    for (int i = 0; i < scan.proj.count; i++) scanHash = ESPDiagHashU32(scanHash, scan.proj.offs[i]);
+    for (int i = 0; i < scan.view.count; i++) scanHash = ESPDiagHashU32(scanHash, scan.view.offs[i]);
+    for (int i = 0; i < scan.vp.count; i++) scanHash = ESPDiagHashU32(scanHash, scan.vp.offs[i]);
+    static uint64_t sLastScanNat = 0;
+    static unsigned int sLastScanHash = 0;
+    if (sLastScanNat != nat || sLastScanHash != scanHash) {
+        sLastScanNat = nat;
+        sLastScanHash = scanHash;
+        NSLog(@"[Flork] native scan %s cam=0x%llx nat=0x%llx proj=%d@0x%llx view=%d@0x%llx vp=%d@0x%llx",
+              tag, (unsigned long long)camObj, (unsigned long long)nat,
+              scan.proj.count, (unsigned long long)(scan.proj.count ? scan.proj.offs[0] : 0),
+              scan.view.count, (unsigned long long)(scan.view.count ? scan.view.offs[0] : 0),
+              scan.vp.count, (unsigned long long)(scan.vp.count ? scan.vp.offs[0] : 0));
+        for (int i = 1; i < scan.proj.count; i++)
+            NSLog(@"[Flork]   proj[%d]=0x%llx", i, (unsigned long long)scan.proj.offs[i]);
+        for (int i = 1; i < scan.view.count; i++)
+            NSLog(@"[Flork]   view[%d]=0x%llx", i, (unsigned long long)scan.view.offs[i]);
+        for (int i = 1; i < scan.vp.count; i++)
+            NSLog(@"[Flork]   vp[%d]=0x%llx", i, (unsigned long long)scan.vp.offs[i]);
+    }
+
+    bool haveFallback = false;
+    float fallback[16];
+    ESPCameraMatrixPick fallbackPick;
+    memset(&fallbackPick, 0, sizeof(fallbackPick));
+    fallbackPick.camObj = camObj;
+    fallbackPick.nat = nat;
+
+    // 1) Direct combined view-projection matrices stored in the native Camera.
+    for (int i = 0; i < scan.vp.count; i++) {
+        const uint64_t off = scan.vp.offs[i];
+        float m[16];
+        if (!_read(nat + off, m, sizeof(m)) || !ESPLooksLikeCombinedVP(m)) continue;
+        if (ESPLocalPointOnScreen(m, localPos, localPosValid, viewW, viewH)) {
+            pick->mode = 1;
+            pick->vpOff = off;
+            pick->localHit = true;
+            memcpy(outMatrix, m, sizeof(m));
+            return true;
+        }
+        if (!haveFallback) {
+            haveFallback = true;
+            memcpy(fallback, m, sizeof(m));
+            fallbackPick.mode = 1;
+            fallbackPick.vpOff = off;
         }
     }
-    static uint64_t loggedSampleNat = 0;
-    if (loggedSampleNat != nat) {
-        loggedSampleNat = nat;
-        float s100[4] = {0}, sD8[4] = {0};
+
+    // 2) Compose Projection * View. Canonical Unity conventions are tried
+    //    first, then generic inverse/flip-z variants for other storage layouts.
+    for (int vi = 0; vi < scan.view.count; vi++) {
+        const uint64_t voff = scan.view.offs[vi];
+        float rawView[16];
+        if (!_read(nat + voff, rawView, sizeof(rawView)) || !ESPLooksLikeAffineOrtho(rawView)) continue;
+        const float det = ESPMatDet3(rawView);
+        if (fabsf(fabsf(det) - 1.0f) > 0.05f) continue;
+        int order[3];
+        if (det > 0.0f) { order[0] = 2; order[1] = 0; order[2] = 1; }
+        else { order[0] = 0; order[1] = 1; order[2] = 2; }
+        for (int oi = 0; oi < 3; oi++) {
+            const int variant = order[oi];
+            float view[16];
+            ESPBuildViewVariant(rawView, variant, view);
+            for (int pi = 0; pi < scan.proj.count; pi++) {
+                const uint64_t poff = scan.proj.offs[pi];
+                float pm[16];
+                if (!_read(nat + poff, pm, sizeof(pm)) || !ESPLooksLikeProjection(pm)) continue;
+                float vp[16];
+                ESPMultiply4x4(pm, view, vp);
+                if (!ESPMatrixCanProject(vp)) continue;
+                if (ESPLocalPointOnScreen(vp, localPos, localPosValid, viewW, viewH)) {
+                    pick->mode = 2;
+                    pick->viewVariant = variant;
+                    pick->viewOff = voff;
+                    pick->projOff = poff;
+                    pick->localHit = true;
+                    memcpy(outMatrix, vp, sizeof(vp));
+                    return true;
+                }
+                if (!haveFallback) {
+                    haveFallback = true;
+                    memcpy(fallback, vp, sizeof(fallback));
+                    fallbackPick.mode = 2;
+                    fallbackPick.viewVariant = variant;
+                    fallbackPick.viewOff = voff;
+                    fallbackPick.projOff = poff;
+                }
+            }
+        }
+    }
+
+    if (haveFallback) {
+        *pick = fallbackPick;
+        memcpy(outMatrix, fallback, sizeof(fallback));
+        return true;
+    }
+
+    static uint64_t sLastSampleNat = 0;
+    if (sLastSampleNat != nat) {
+        sLastSampleNat = nat;
+        float s100[4] = {0}, sD8[4] = {0}, s140[4] = {0};
         bool ok100 = _read(nat + 0x100, s100, sizeof(s100));
         bool okD8 = _read(nat + 0xD8, sD8, sizeof(sD8));
+        bool ok140 = _read(nat + 0x140, s140, sizeof(s140));
         NSLog(@"[Flork] nat samples %s nat=0x%llx 0x100(ok=%d)=%.3f %.3f %.3f %.3f "
-              @"0xD8(ok=%d)=%.3f %.3f %.3f %.3f",
+              @"0xD8(ok=%d)=%.3f %.3f %.3f %.3f 0x140(ok=%d)=%.3f %.3f %.3f %.3f",
               tag, (unsigned long long)nat, ok100 ? 1 : 0, s100[0], s100[1], s100[2], s100[3],
-              okD8 ? 1 : 0, sD8[0], sD8[1], sD8[2], sD8[3]);
+              okD8 ? 1 : 0, sD8[0], sD8[1], sD8[2], sD8[3],
+              ok140 ? 1 : 0, s140[0], s140[1], s140[2], s140[3]);
     }
-    return NULL;
+    return false;
+}
+
+static bool ESPValidateCachedMatrix(const Vector3 *localPos, bool localPosValid,
+                                    float viewW, float viewH)
+{
+    if (!gMatCacheValid || gMatCamObj == 0) return false;
+    const uint64_t nat = ReadAddr<uint64_t>(gMatCamObj + 0x10);
+    if (!isVaildPtr((long)nat)) return false;
+    float vp[16];
+    if (gMatMode == 1) {
+        if (!_read(nat + gMatVpOff, vp, sizeof(vp)) || !ESPLooksLikeCombinedVP(vp)) return false;
+    } else if (gMatMode == 2) {
+        float rawView[16], pm[16];
+        if (!_read(nat + gMatViewOff, rawView, sizeof(rawView)) ||
+            !_read(nat + gMatProjOff, pm, sizeof(pm))) return false;
+        if (!ESPLooksLikeAffineOrtho(rawView) || !ESPLooksLikeProjection(pm)) return false;
+        const float det = ESPMatDet3(rawView);
+        if (fabsf(fabsf(det) - 1.0f) > 0.05f) return false;
+        float view[16];
+        ESPBuildViewVariant(rawView, gMatViewVariant, view);
+        ESPMultiply4x4(pm, view, vp);
+        if (!ESPMatrixCanProject(vp)) return false;
+    } else {
+        return false;
+    }
+    if (gMatPickedWithLocal && localPosValid && localPos != NULL &&
+        !ESPLocalPointOnScreen(vp, localPos, true, viewW, viewH)) {
+        return false;
+    }
+    memcpy(gMatrixBuf, vp, sizeof(gMatrixBuf));
+    return true;
+}
+
+static void ESPStoreMatrixPick(const ESPCameraMatrixPick *pick, const float matrix[16],
+                               const Vector3 *localPos, bool localPosValid,
+                               float viewW, float viewH, uint64_t *outOff, bool *outValid)
+{
+    gMatCamObj = pick->camObj;
+    gMatMode = pick->mode;
+    gMatViewVariant = pick->viewVariant;
+    gMatVpOff = pick->vpOff;
+    gMatViewOff = pick->viewOff;
+    gMatProjOff = pick->projOff;
+    gMatPickedWithLocal = pick->localHit;
+    memcpy(gMatrixBuf, matrix, sizeof(gMatrixBuf));
+    gMatCacheValid = true;
+    if (outOff) *outOff = (pick->mode == 1) ? pick->vpOff : pick->projOff;
+    if (outValid) *outValid = true;
+    gDiagMatMode = pick->mode;
+    gDiagViewVariant = pick->viewVariant;
+    gDiagLocalHit = pick->localHit ? 1 : 0;
+
+    float lx = 0.0f, ly = 0.0f;
+    if (localPosValid && localPos != NULL) {
+        ESPProjectPointXY(matrix, *localPos, viewW, viewH, &lx, &ly);
+    }
+    static uint64_t sLogCam = 0;
+    static int sLogMode = -1, sLogVariant = -1;
+    static uint64_t sLogVp = 0, sLogView = 0, sLogProj = 0;
+    if (sLogCam == pick->camObj && sLogMode == pick->mode &&
+        sLogVariant == pick->viewVariant &&
+        sLogVp == pick->vpOff && sLogView == pick->viewOff && sLogProj == pick->projOff) {
+        return;
+    }
+    sLogCam = pick->camObj; sLogMode = pick->mode; sLogVariant = pick->viewVariant;
+    sLogVp = pick->vpOff; sLogView = pick->viewOff; sLogProj = pick->projOff;
+    NSLog(@"[Flork] MATRIX OK cam=0x%llx nat=0x%llx mode=%d vv=%d vp=0x%llx view=0x%llx proj=0x%llx "
+          @"localHit=%d local=(%.1f,%.1f) "
+          @"m=[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]",
+          (unsigned long long)pick->camObj, (unsigned long long)pick->nat,
+          pick->mode, pick->viewVariant, (unsigned long long)pick->vpOff,
+          (unsigned long long)pick->viewOff, (unsigned long long)pick->projOff,
+          pick->localHit ? 1 : 0, lx, ly,
+          matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5], matrix[6], matrix[7],
+          matrix[8], matrix[9], matrix[10], matrix[11], matrix[12], matrix[13], matrix[14], matrix[15]);
+}
+
+static void ESPAddCameraCandidate(uint64_t *cams, char tags[][40], int *count,
+                                  uint64_t p, const char *tag)
+{
+    if (!isVaildPtr((long)p) || *count >= ESP_MAT_CAND_MAX) return;
+    for (int i = 0; i < *count; i++) if (cams[i] == p) return;
+    cams[*count] = p;
+    snprintf(tags[*count], 40, "%s", tag);
+    (*count)++;
+}
+
+static void ESPLogDiagState(long long facadeRVA, uint64_t facadeClass, uint64_t staticBlock,
+                            uint64_t currentGame, uint64_t currentMatchGame, uint64_t matchGame,
+                            uint64_t mg, uint64_t mgrE0, const char *clsE0,
+                            uint64_t mgrD8, const char *clsD8)
+{
+    unsigned int h = 2166136261u;
+    h = ESPDiagHashU32(h, (uint64_t)facadeRVA);
+    h = ESPDiagHashU32(h, facadeClass);
+    h = ESPDiagHashU32(h, staticBlock);
+    h = ESPDiagHashU32(h, currentGame);
+    h = ESPDiagHashU32(h, currentMatchGame);
+    h = ESPDiagHashU32(h, matchGame);
+    h = ESPDiagHashU32(h, mg);
+    h = ESPDiagHashU32(h, mgrE0);
+    h = ESPDiagHashU32(h, mgrD8);
+    h = ESPDiagHashStr(h, clsE0);
+    h = ESPDiagHashStr(h, clsD8);
+    h = ESPDiagHashStr(h, gDiagFacadeCls);
+    h = ESPDiagHashStr(h, gDiagGameCls);
+    h = ESPDiagHashStr(h, gDiagMatchCls);
+    static unsigned int sLastHash = 0;
+    static CFAbsoluteTime sLastLog = 0;
+    const CFAbsoluteTime now = CACurrentMediaTime();
+    if (sLastHash == h && now - sLastLog < 5.0) return;
+    sLastHash = h;
+    sLastLog = now;
+    NSLog(@"[Flork] facade rva=0x%llx class=0x%llx(%s) static=0x%llx "
+          @"game=%s(0x%llx) match=%s(0x%llx) arg=0x%llx mg=0x%llx "
+          @"+E0=0x%llx(%s) +D8=0x%llx(%s)",
+          (unsigned long long)facadeRVA, (unsigned long long)facadeClass, gDiagFacadeCls,
+          (unsigned long long)staticBlock, gDiagGameCls, (unsigned long long)currentGame,
+          gDiagMatchCls, (unsigned long long)currentMatchGame, (unsigned long long)matchGame,
+          (unsigned long long)mg, (unsigned long long)mgrE0, clsE0,
+          (unsigned long long)mgrD8, clsD8);
+}
+
+static void ESPCollectManagerCameras(uint64_t mgr, uint64_t *camCand,
+                                     char camTag[][40], int *camCount)
+{
+    for (uint64_t bo = 0x8; bo <= 0x600; bo += 8) {
+        uint64_t p = ReadAddr<uint64_t>(mgr + bo);
+        if (!isVaildPtr((long)p)) continue;
+        char cls[64] = {0};
+        ESPClassNameOf(p, cls, sizeof(cls));
+        if (strcmp(cls, "Camera") == 0) {
+            gDiagCamHits++;
+            char tag[40];
+            snprintf(tag, sizeof(tag), "mgr+0x%llx", (unsigned long long)bo);
+            ESPAddCameraCandidate(camCand, camTag, camCount, p, tag);
+            continue;
+        }
+        if (strstr(cls, "Camera") == NULL) continue;
+
+        const size_t clsLen = strlen(cls);
+        if (clsLen >= 2 && strcmp(cls + clsLen - 2, "[]") == 0) {
+            const int len = ReadAddr<int>(p + 0x18);
+            const uint64_t items = ReadAddr<uint64_t>(p + 0x20);
+            if (len <= 0 || len > 16 || !isVaildPtr((long)items)) continue;
+            for (int i = 0; i < len; i++) {
+                uint64_t controller = ReadAddr<uint64_t>(items + 0x20 + 8 * i);
+                if (!isVaildPtr((long)controller)) continue;
+                char ccls[64] = {0};
+                ESPClassNameOf(controller, ccls, sizeof(ccls));
+                const bool isCamera = (strcmp(ccls, "Camera") == 0);
+                if (isCamera) {
+                    gDiagCamHits++;
+                    char tag[40];
+                    snprintf(tag, sizeof(tag), "mgr+0x%llx[%d]", (unsigned long long)bo, i);
+                    ESPAddCameraCandidate(camCand, camTag, camCount, controller, tag);
+                    continue;
+                }
+                // CameraControllerBase stores its Camera at +0x30; scan the
+                // element regardless of subclass name since some controller
+                // subclasses are obfuscated/not named *Camera*.
+                for (uint64_t o2 = 0x10; o2 <= 0x80; o2 += 8) {
+                    uint64_t q = ReadAddr<uint64_t>(controller + o2);
+                    if (!ESPObjectHasClass(q, "Camera")) continue;
+                    gDiagCamHits++;
+                    char tag[40];
+                    snprintf(tag, sizeof(tag), "mgr+0x%llx[%d]+0x%llx",
+                             (unsigned long long)bo, i, (unsigned long long)o2);
+                    ESPAddCameraCandidate(camCand, camTag, camCount, q, tag);
+                }
+            }
+        } else {
+            for (uint64_t o2 = 0x10; o2 <= 0x80; o2 += 8) {
+                uint64_t q = ReadAddr<uint64_t>(p + o2);
+                if (!ESPObjectHasClass(q, "Camera")) continue;
+                gDiagCamHits++;
+                char tag[40];
+                snprintf(tag, sizeof(tag), "mgr+0x%llx/+0x%llx",
+                         (unsigned long long)bo, (unsigned long long)o2);
+                ESPAddCameraCandidate(camCand, camTag, camCount, q, tag);
+            }
+        }
+    }
 }
 
 static float *ESPResolveViewMatrix(uint64_t matchGame, uint64_t camera,
+                                   const Vector3 *localPos, bool localPosValid,
+                                   float viewW, float viewH,
                                    uint64_t *outOff, bool *outValid)
 {
     *outValid = false;
+    if (outOff) *outOff = 0;
 
-    if (gMatCacheValid && gMatCamObj) {
-        uint64_t nat = ReadAddr<uint64_t>(gMatCamObj + 0x10);
-        if (isVaildPtr((long)nat) && ESPMatrixScore(nat + gMatOff) > 0 &&
-            _read(nat + gMatOff, gMatrixBuf, sizeof(gMatrixBuf))) {
-            *outOff = gMatOff; *outValid = true;
+    if (gMatCacheValid) {
+        if (ESPValidateCachedMatrix(localPos, localPosValid, viewW, viewH)) {
+            if (outOff) *outOff = (gMatMode == 1) ? gMatVpOff : gMatProjOff;
+            *outValid = true;
+            gDiagMatMode = gMatMode;
+            gDiagViewVariant = gMatViewVariant;
+            gDiagLocalHit = gMatPickedWithLocal ? 1 : 0;
             return gMatrixBuf;
         }
         gMatCacheValid = false;
@@ -392,115 +907,162 @@ static float *ESPResolveViewMatrix(uint64_t matchGame, uint64_t camera,
     scannedOnce = true;
     lastScanTime = now;
 
+    gDiagFacadeCls[0] = 0;
     gDiagGameCls[0] = 0; gDiagMatchCls[0] = 0; gDiagMgrCls[0] = 0;
-    gDiagMgr20Cls[0] = 0; gDiagMgr28Cls[0] = 0;
-    gDiagCamHits = 0; gDiagVpMats = 0; gDiagViewMats = 0; gDiagNatValid = 0;
-    gDiagViewTries = 0;
+    gDiagMgr20Cls[0] = 0; gDiagMgr28Cls[0] = 0; gDiagMgrOff = 0;
+    gDiagCamHits = 0; gDiagProjMats = 0; gDiagViewMats = 0; gDiagVpMats = 0;
+    gDiagNatValid = 0; gDiagLocalHit = 0; gDiagMatMode = 0; gDiagViewVariant = 0;
 
-    // GameFacade static path: typeInfo -> static_fields (+0xB8)
-    //   static+0x0 = CurrentGame, static+0x8 = CurrentMatchGame
-    //   CurrentMatchGame+0xD8 = m_CameraControllerManager (dump.cs 1.135.1)
-    uint64_t facadeRVA = ESPGetGameFacadeRVA();
-    uint64_t facadeClass = ReadAddr<uint64_t>(Moudule_Base + facadeRVA);
-    uint64_t staticBlock = ReadAddr<uint64_t>(facadeClass + 0xB8);
-    uint64_t currentGame = ReadAddr<uint64_t>(staticBlock + 0x0);
-    uint64_t currentMatchGame = ReadAddr<uint64_t>(staticBlock + 0x8);
+    // GameFacade static path (verified at runtime: Il2CppClass name GameFacade):
+    //   static_fields (+0xB8) +0x0 = CurrentGame, +0x8 = CurrentMatchGame
+    // The true 1.135.1 dump (metadata v31 + UnityFramework) confirms:
+    //   MatchGame +0xD8 = m_GRIDataPool, +0xE0 = m_CameraControllerManager
+    //   EIJPMNHLIFK : DFJGMFPBCJG : GNFCCFLANDF : MatchGame
+    //   CameraControllerManager +0x20/+0x28 = Camera, +0x40 = CameraControllerBase[]
+    //   CameraControllerBase +0x30 = protected Camera
+    // The old GameLogic CameraMain(+0xD8) reads GRIDataPool, so camera/matrix are
+    // resolved here via +0xE0 with class verification and field-scan fallbacks.
+    const uint64_t facadeRVA = ESPGetGameFacadeRVA();
+    const uint64_t facadeClass = ReadAddr<uint64_t>(Moudule_Base + facadeRVA);
+    ESPClassStructName(facadeClass, gDiagFacadeCls, sizeof(gDiagFacadeCls));
+    const uint64_t staticBlock = ReadAddr<uint64_t>(facadeClass + 0xB8);
+    const uint64_t currentGame = ReadAddr<uint64_t>(staticBlock + 0x0);
+    const uint64_t currentMatchGame = ReadAddr<uint64_t>(staticBlock + 0x8);
     ESPClassNameOf(currentGame, gDiagGameCls, sizeof(gDiagGameCls));
     ESPClassNameOf(currentMatchGame, gDiagMatchCls, sizeof(gDiagMatchCls));
-    NSLog(@"[Flork] facade rva=0x%llx class=0x%llx static=0x%llx "
-          @"game=%s(0x%llx) match=%s(0x%llx) arg=0x%llx",
-          (unsigned long long)facadeRVA, (unsigned long long)facadeClass,
-          (unsigned long long)staticBlock, gDiagGameCls, (unsigned long long)currentGame,
-          gDiagMatchCls, (unsigned long long)currentMatchGame,
-          (unsigned long long)matchGame);
 
     uint64_t mg = isVaildPtr((long)currentMatchGame) ? currentMatchGame : matchGame;
-    uint64_t mgr = ReadAddr<uint64_t>(mg + 0xD8);
-    uint64_t c20 = ReadAddr<uint64_t>(mgr + 0x20);
-    uint64_t c28 = ReadAddr<uint64_t>(mgr + 0x28);
-    ESPClassNameOf(mgr, gDiagMgrCls, sizeof(gDiagMgrCls));
-    ESPClassNameOf(c20, gDiagMgr20Cls, sizeof(gDiagMgr20Cls));
-    ESPClassNameOf(c28, gDiagMgr28Cls, sizeof(gDiagMgr28Cls));
-    NSLog(@"[Flork] mg=0x%llx mgr(+0xD8)=0x%llx '%s' "
-          @"+20=0x%llx '%s' +28=0x%llx '%s'",
-          (unsigned long long)mg, (unsigned long long)mgr, gDiagMgrCls,
-          (unsigned long long)c20, gDiagMgr20Cls,
-          (unsigned long long)c28, gDiagMgr28Cls);
+    if (!isVaildPtr((long)mg)) mg = matchGame;
+    const uint64_t mgrE0 = isVaildPtr((long)mg) ? ReadAddr<uint64_t>(mg + 0xE0) : 0;
+    const uint64_t mgrD8 = isVaildPtr((long)mg) ? ReadAddr<uint64_t>(mg + 0xD8) : 0;
+    char clsE0[64] = {0}, clsD8[64] = {0};
+    ESPClassNameOf(mgrE0, clsE0, sizeof(clsE0));
+    ESPClassNameOf(mgrD8, clsD8, sizeof(clsD8));
+    ESPLogDiagState((long long)facadeRVA, facadeClass, staticBlock, currentGame,
+                    currentMatchGame, matchGame, mg, mgrE0, clsE0, mgrD8, clsD8);
 
-    // 1) Direct candidates from the static path.
-    uint64_t direct[3] = { camera, c20, c28 };
-    const char *directTags[3] = { "camera", "mgr20", "mgr28" };
-    for (int i = 0; i < 3; i++) {
-        uint64_t cand = direct[i];
-        if (i > 0) {
-            if (!ESPObjectHasClass(cand, "Camera")) continue;
-            gDiagCamHits++;
-        }
-        float *m = ESPTryCameraObject(cand, directTags[i], outOff, outValid);
-        if (m) return m;
+    uint64_t mgr = 0;
+    if (strcmp(clsE0, "CameraControllerManager") == 0) {
+        mgr = mgrE0; gDiagMgrOff = 0xE0;
+    } else if (strcmp(clsD8, "CameraControllerManager") == 0) {
+        mgr = mgrD8; gDiagMgrOff = 0xD8;
     }
-
-    // 2) Scan the camera manager for managed Camera objects, including cameras
-    //    owned by CameraControllerBase components (their camera is at +0x30).
-    if (isVaildPtr((long)mgr)) {
-        for (uint64_t bo = 0x8; bo <= 0x600; bo += 8) {
-            uint64_t p = ReadAddr<uint64_t>(mgr + bo);
+    if (mgr == 0 && isVaildPtr((long)mg)) {
+        for (uint64_t bo = 0x8; bo <= 0x1000; bo += 8) {
+            uint64_t p = ReadAddr<uint64_t>(mg + bo);
             if (!isVaildPtr((long)p)) continue;
             char cls[64] = {0};
             ESPClassNameOf(p, cls, sizeof(cls));
-            bool isCamera = strcmp(cls, "Camera") == 0;
-            if (isCamera) {
-                gDiagCamHits++;
-                char tag[32];
-                snprintf(tag, sizeof(tag), "mgr+0x%llx", (unsigned long long)bo);
-                float *m = ESPTryCameraObject(p, tag, outOff, outValid);
-                if (m) return m;
-            } else if (strstr(cls, "Camera") != NULL) {
-                for (uint64_t o2 = 0x10; o2 <= 0x80; o2 += 8) {
-                    uint64_t q = ReadAddr<uint64_t>(p + o2);
-                    if (!ESPObjectHasClass(q, "Camera")) continue;
-                    gDiagCamHits++;
-                    char tag[48];
-                    snprintf(tag, sizeof(tag), "mgr+0x%llx/+0x%llx",
-                             (unsigned long long)bo, (unsigned long long)o2);
-                    float *m = ESPTryCameraObject(q, tag, outOff, outValid);
-                    if (m) return m;
-                }
+            if (strcmp(cls, "CameraControllerManager") == 0) {
+                mgr = p; gDiagMgrOff = bo;
+                break;
             }
         }
     }
+    if (mgr == 0) {
+        if (isVaildPtr((long)mgrE0)) { mgr = mgrE0; gDiagMgrOff = 0xE0; }
+        else if (isVaildPtr((long)mgrD8)) { mgr = mgrD8; gDiagMgrOff = 0xD8; }
+    }
+    if (isVaildPtr((long)mgr)) ESPClassNameOf(mgr, gDiagMgrCls, sizeof(gDiagMgrCls));
 
-    // 3) Fallback: scan CurrentMatchGame fields and GameFacade static fields
-    //    for objects of class Camera.
-    if (isVaildPtr((long)mg)) {
-        for (uint64_t bo = 0x8; bo <= 0x2000; bo += 8) {
+    const uint64_t c20 = isVaildPtr((long)mgr) ? ReadAddr<uint64_t>(mgr + 0x20) : 0;
+    const uint64_t c28 = isVaildPtr((long)mgr) ? ReadAddr<uint64_t>(mgr + 0x28) : 0;
+    ESPClassNameOf(c20, gDiagMgr20Cls, sizeof(gDiagMgr20Cls));
+    ESPClassNameOf(c28, gDiagMgr28Cls, sizeof(gDiagMgr28Cls));
+    static uint64_t sLastMgrLog = 0;
+    static unsigned int sLastMgrHash = 0;
+    unsigned int mgrHash = ESPDiagHashU32(2166136261u, mgr);
+    mgrHash = ESPDiagHashU32(mgrHash, c20);
+    mgrHash = ESPDiagHashU32(mgrHash, c28);
+    mgrHash = ESPDiagHashStr(mgrHash, gDiagMgrCls);
+    mgrHash = ESPDiagHashStr(mgrHash, gDiagMgr20Cls);
+    mgrHash = ESPDiagHashStr(mgrHash, gDiagMgr28Cls);
+    if (sLastMgrLog != mgr || sLastMgrHash != mgrHash) {
+        sLastMgrLog = mgr; sLastMgrHash = mgrHash;
+        NSLog(@"[Flork] mgr(+0x%llx)=0x%llx '%s' +20=0x%llx '%s' +28=0x%llx '%s'",
+              (unsigned long long)gDiagMgrOff, (unsigned long long)mgr, gDiagMgrCls,
+              (unsigned long long)c20, gDiagMgr20Cls,
+              (unsigned long long)c28, gDiagMgr28Cls);
+    }
+
+    uint64_t camCand[ESP_MAT_CAND_MAX];
+    char camTag[ESP_MAT_CAND_MAX][40];
+    int camCount = 0;
+
+    if (ESPObjectHasClass(camera, "Camera")) {
+        gDiagCamHits++;
+        ESPAddCameraCandidate(camCand, camTag, &camCount, camera, "arg");
+    }
+    if (ESPObjectHasClass(c20, "Camera")) {
+        gDiagCamHits++;
+        ESPAddCameraCandidate(camCand, camTag, &camCount, c20, "mgr+0x20");
+    }
+    if (ESPObjectHasClass(c28, "Camera")) {
+        gDiagCamHits++;
+        ESPAddCameraCandidate(camCand, camTag, &camCount, c28, "mgr+0x28");
+    }
+    if (isVaildPtr((long)mgr)) {
+        ESPCollectManagerCameras(mgr, camCand, camTag, &camCount);
+    }
+    if (camCount == 0 && isVaildPtr((long)mg)) {
+        for (uint64_t bo = 0x8; bo <= 0x1000; bo += 8) {
             uint64_t p = ReadAddr<uint64_t>(mg + bo);
             if (!ESPObjectHasClass(p, "Camera")) continue;
             gDiagCamHits++;
-            char tag[32];
+            char tag[40];
             snprintf(tag, sizeof(tag), "mg+0x%llx", (unsigned long long)bo);
-            float *m = ESPTryCameraObject(p, tag, outOff, outValid);
-            if (m) return m;
+            ESPAddCameraCandidate(camCand, camTag, &camCount, p, tag);
         }
     }
-    if (isVaildPtr((long)staticBlock)) {
+    if (camCount == 0 && isVaildPtr((long)staticBlock)) {
         for (uint64_t bo = 0x0; bo <= 0x400; bo += 8) {
             uint64_t p = ReadAddr<uint64_t>(staticBlock + bo);
             if (!ESPObjectHasClass(p, "Camera")) continue;
             gDiagCamHits++;
-            char tag[32];
+            char tag[40];
             snprintf(tag, sizeof(tag), "facade+0x%llx", (unsigned long long)bo);
-            float *m = ESPTryCameraObject(p, tag, outOff, outValid);
-            if (m) return m;
+            ESPAddCameraCandidate(camCand, camTag, &camCount, p, tag);
         }
     }
 
-    NSLog(@"[Flork] matrix unresolved mg=0x%llx mgr=0x%llx camHits=%d natV=%d vp=%d vm=%d",
-          (unsigned long long)mg, (unsigned long long)mgr, gDiagCamHits,
-          gDiagNatValid, gDiagVpMats, gDiagViewMats);
+    bool haveFallback = false;
+    ESPCameraMatrixPick fallbackPick;
+    float fallbackMatrix[16];
+    memset(&fallbackPick, 0, sizeof(fallbackPick));
+    memset(fallbackMatrix, 0, sizeof(fallbackMatrix));
+
+    for (int i = 0; i < camCount; i++) {
+        ESPCameraMatrixPick pick;
+        float m[16];
+        if (!ESPTryCameraObjectMatrix(camCand[i], camTag[i], localPos, localPosValid,
+                                      viewW, viewH, &pick, m)) continue;
+        if (pick.localHit) {
+            ESPStoreMatrixPick(&pick, m, localPos, localPosValid, viewW, viewH, outOff, outValid);
+            return gMatrixBuf;
+        }
+        if (!haveFallback) {
+            haveFallback = true;
+            fallbackPick = pick;
+            memcpy(fallbackMatrix, m, sizeof(fallbackMatrix));
+        }
+    }
+    if (haveFallback) {
+        ESPStoreMatrixPick(&fallbackPick, fallbackMatrix, localPos, localPosValid,
+                           viewW, viewH, outOff, outValid);
+        return gMatrixBuf;
+    }
+
+    static CFAbsoluteTime sLastUnresolvedLog = 0;
+    if (now - sLastUnresolvedLog >= 2.0) {
+        sLastUnresolvedLog = now;
+        NSLog(@"[Flork] matrix unresolved mg=0x%llx mgr=0x%llx camHits=%d camCand=%d "
+              @"natV=%d proj=%d view=%d vp=%d mode=%d/%d localHit=%d",
+              (unsigned long long)mg, (unsigned long long)mgr, gDiagCamHits, camCount,
+              gDiagNatValid, gDiagProjMats, gDiagViewMats, gDiagVpMats,
+              gDiagMatMode, gDiagViewVariant, gDiagLocalHit);
+    }
     return NULL;
 }
-
 - (void)update_data
 {
     static dispatch_once_t markerOnce;
@@ -588,10 +1150,6 @@ static float *ESPResolveViewMatrix(uint64_t matchGame, uint64_t camera,
     }
 
     uint64_t camera = CameraMain(matchGame);
-    if (!isVaildPtr((long)camera)) {
-        [self updateStatusText:@"In match\nWaiting for camera..."];
-        return;
-    }
 
     uint64_t match = getMatch(matchGame);
     if (!isVaildPtr((long)match)) {
@@ -655,15 +1213,22 @@ static float *ESPResolveViewMatrix(uint64_t matchGame, uint64_t camera,
 
     uint64_t camMatrixOffset = 0;
     bool camMatrixValid = false;
-    float *matrix = ESPResolveViewMatrix(matchGame, camera, &camMatrixOffset, &camMatrixValid);
+    float *matrix = ESPResolveViewMatrix(matchGame, camera,
+                                         &myLocation, myLocationValid,
+                                         (float)viewWidth, (float)viewHeight,
+                                         &camMatrixOffset, &camMatrixValid);
     if (!camMatrixValid || !matrix) {
         [self updateStatusText:[NSString stringWithFormat:
-            @"In match\ng=%s mg=%s\nmgr=%s 20=%s 28=%s\nhits=%d nat=%d vp=%d vm=%d p=%d",
+            @"In match g=%s mg=%s\nmgr+0x%llx=%s 20=%s 28=%s\n"
+             @"hits=%d nat=%d p/v/vp=%d/%d/%d mode=%d/%d loc=%d p=%d",
             gDiagGameCls[0] ? gDiagGameCls : "?", gDiagMatchCls[0] ? gDiagMatchCls : "?",
+            (unsigned long long)gDiagMgrOff,
             gDiagMgrCls[0] ? gDiagMgrCls : "?",
             gDiagMgr20Cls[0] ? gDiagMgr20Cls : "?",
             gDiagMgr28Cls[0] ? gDiagMgr28Cls : "?",
-            gDiagCamHits, gDiagNatValid, gDiagVpMats, gDiagViewMats, coutValue]];
+            gDiagCamHits, gDiagNatValid,
+            gDiagProjMats, gDiagViewMats, gDiagVpMats,
+            gDiagMatMode, gDiagViewVariant, gDiagLocalHit, coutValue]];
         return;
     }
     static uint64_t lastMatrixOffset = 0;
