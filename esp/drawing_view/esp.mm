@@ -308,11 +308,28 @@ static uint64_t gDiagMgr = 0;
 static uint64_t gMatHop = 0, gMatBaseOff = 0, gMatOff = 0;
 static bool gMatCacheValid = false;
 
+static void ESPClassNameOf(uint64_t obj, char *buf, size_t n)
+{
+    buf[0] = 0;
+    if (!isVaildPtr((long)obj)) return;
+    uint64_t k = ReadAddr<uint64_t>(obj);
+    if (!isVaildPtr((long)k)) return;
+    uint64_t np = ReadAddr<uint64_t>(k + 0x10);
+    if (!isVaildPtr((long)np)) return;
+    _read(np, buf, n - 1);
+}
+
+static char gDiagCamCls[64] = {0};
+static char gDiagMgrCls[64] = {0};
+static int gDiagCamLike = 0;
+static uint64_t gDiagCamLikeOff = 0;
+
 static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
                                    uint64_t *outOff, bool *outValid)
 {
     *outValid = false;
     gDiagNatValid = 0; gDiagCamObjs = 0; gDiagViewMats = 0; gDiagMgr = 0;
+    gDiagCamCls[0] = 0; gDiagMgrCls[0] = 0; gDiagCamLike = 0; gDiagCamLikeOff = 0;
 
     if (gMatCacheValid) {
         uint64_t b = 0;
@@ -335,6 +352,8 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
 
     // Stage A: treat the hint as the camera object, follow +0x10 to native.
     uint64_t nat = ReadAddr<uint64_t>(camera + 0x10);
+    ESPClassNameOf(camera, gDiagCamCls, sizeof(gDiagCamCls));
+    NSLog(@"[Flork] cam class='%s'", gDiagCamCls);
     NSLog(@"[Flork] stageA camera=0x%llx nat=0x%llx", (unsigned long long)camera,
           (unsigned long long)nat);
     if (isVaildPtr((long)nat)) {
@@ -354,6 +373,8 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
     // Stage B: find an object of class Camera inside the camera manager.
     uint64_t mgr = ReadAddr<uint64_t>(match + 0xD8);
     gDiagMgr = mgr;
+    ESPClassNameOf(mgr, gDiagMgrCls, sizeof(gDiagMgrCls));
+    NSLog(@"[Flork] mgr class='%s'", gDiagMgrCls);
     NSLog(@"[Flork] stageB manager=0x%llx", (unsigned long long)mgr);
 
     int cameraHits = 0;
@@ -394,6 +415,24 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
     }
     NSLog(@"[Flork] diag natV=%d mgr=0x%llx camObjs=%d viewMats=%d",
           gDiagNatValid, (unsigned long long)gDiagMgr, gDiagCamObjs, gDiagViewMats);
+    for (uint64_t bo = 0x8; bo <= 0x4000; bo += 8) {
+        uint64_t p = ReadAddr<uint64_t>(match + bo);
+        if (!isVaildPtr((long)p)) continue;
+        char c[64]; ESPClassNameOf(p, c, sizeof(c));
+        if (strstr(c, "Camera")) { gDiagCamLike++; if (!gDiagCamLikeOff) gDiagCamLikeOff = bo; }
+    }
+    for (uint64_t bo = 0x8; bo <= 0x800; bo += 8) {
+        uint64_t p = ReadAddr<uint64_t>(match + bo);
+        if (!isVaildPtr((long)p)) continue;
+        for (uint64_t o2 = 0x8; o2 <= 0x400; o2 += 8) {
+            uint64_t q = ReadAddr<uint64_t>(p + o2);
+            if (!isVaildPtr((long)q)) continue;
+            char c[64]; ESPClassNameOf(q, c, sizeof(c));
+            if (strstr(c, "Camera")) { gDiagCamLike++; if (!gDiagCamLikeOff) gDiagCamLikeOff = bo; }
+        }
+    }
+    NSLog(@"[Flork] camLike=%d firstOff=0x%llx", gDiagCamLike,
+          (unsigned long long)gDiagCamLikeOff);
     return NULL;
 }
 
@@ -554,9 +593,10 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
     float *matrix = ESPResolveViewMatrix(match, camera, &camMatrixOffset, &camMatrixValid);
     if (!camMatrixValid || !matrix) {
         [self updateStatusText:[NSString stringWithFormat:
-            @"In match\ncam=0x%llx natV=%d mgr=0x%llx\ncamObjs=%d viewMats=%d players=%d",
-            (unsigned long long)camera, gDiagNatValid, (unsigned long long)gDiagMgr,
-            gDiagCamObjs, gDiagViewMats, coutValue]];
+            @"In match\ncam=%s natV=%d\nmgr=%s\ncamLike=%d@0x%llx players=%d",
+            gDiagCamCls[0] ? gDiagCamCls : "?", gDiagNatValid,
+            gDiagMgrCls[0] ? gDiagMgrCls : "?", gDiagCamLike,
+            (unsigned long long)gDiagCamLikeOff, coutValue]];
         return;
     }
     static uint64_t lastMatrixOffset = 0;
