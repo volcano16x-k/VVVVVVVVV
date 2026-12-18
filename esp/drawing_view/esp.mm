@@ -259,42 +259,23 @@ uint64_t Moudule_Base = 0;
     uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x3F0);
     Vector3 myLocation = getPositionExt(mainCameraTransform);
     
-    static const int kPlayerListOffsets[] = {0x158, 0x160, 0x570};
-    static int lastListOffset = 0;
-    int listOffset = 0;
-    uint64_t tValue = 0;
-    int coutValue = 0;
-    for (size_t c = 0; c < sizeof(kPlayerListOffsets) / sizeof(kPlayerListOffsets[0]); c++) {
-        int candidateOffset = kPlayerListOffsets[c];
-        uint64_t listObj = ReadAddr<uint64_t>(match + candidateOffset);
-        if (!isVaildPtr((long)listObj)) continue;
-        int count = ReadAddr<int>(listObj + 0x18);
-        if (count <= 0 || count > 200) continue;
-        uint64_t items = ReadAddr<uint64_t>(listObj + 0x10);
-        if (!isVaildPtr((long)items)) continue;
-        int arrLen = ReadAddr<int>(items + 0x18);
-        if (arrLen <= 0) continue;
-        if (arrLen < count) count = arrLen;
-        listOffset = candidateOffset;
-        tValue = items;
-        coutValue = count;
-        break;
-    }
-    if (listOffset == 0) {
-        [self updateStatusText:@"In match\nPlayer list not found (tried 0x158, 0x160, 0x570)"];
+    uint64_t trackedPlayers[ESP_MAX_MATCH_PLAYERS];
+    char containerDiag[256] = {0};
+    int coutValue = ESPCollectMatchPlayers(match, myPawnObject, trackedPlayers,
+                                           ESP_MAX_MATCH_PLAYERS,
+                                           containerDiag, sizeof(containerDiag));
+    if (coutValue <= 0) {
+        [self updateStatusText:[NSString stringWithFormat:@"In match\nNo players found\n%s",
+                                  containerDiag[0] ? containerDiag : "cls=?"]];
         return;
-    }
-    if (listOffset != lastListOffset) {
-        lastListOffset = listOffset;
-        NSLog(@"[Flork] player list offset 0x%x", listOffset);
     }
     
     float *matrix = GetViewMatrix(camera);
 
     if (viewWidth > 0 && viewHeight > 0) {
         for (int i = 0; i < coutValue; i++) {
-            uint64_t PawnObject = ReadAddr<uint64_t>(tValue + 0x20 + 8 * i);
-            if (!isVaildPtr(PawnObject)) continue;
+            uint64_t PawnObject = trackedPlayers[i];
+            if (!isVaildPtr((long)PawnObject) || PawnObject == myPawnObject) continue;
 
             bool isLocalTeam = isLocalTeamMate(myPawnObject, PawnObject);
             if (isLocalTeam) continue;
@@ -346,11 +327,7 @@ uint64_t Moudule_Base = 0;
     }
 
     if (countObject == 0) {
-        if (coutValue <= 0) {
-            [self updateStatusText:@"In match\nNo players in list yet"];
-        } else {
-            [self updateStatusText:[NSString stringWithFormat:@"In match\n%d players in list; none drawable yet (bones/names/distance)", coutValue]];
-        }
+        [self updateStatusText:[NSString stringWithFormat:@"In match\n%d players found; none drawable yet (bones/names/distance)", coutValue]];
     } else {
         [self updateStatusText:@""];
     }

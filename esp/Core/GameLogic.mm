@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <CoreFoundation/CoreFoundation.h>
@@ -767,4 +768,213 @@ void ESPGetGameFacadeScanProgress(uint64_t *scannedBytes, uint64_t *totalBytes, 
     if (scannedBytes != NULL) *scannedBytes = gGameFacadeScanScannedBytes.load();
     if (totalBytes != NULL) *totalBytes = gGameFacadeScanTotalBytes.load();
     if (probes != NULL) *probes = gGameFacadeScanProbes.load();
+}
+
+#pragma mark - Match player collections (1.135.1 dump.cs)
+
+// JMAGGLCNGIG (TypeDef 32437) containers from dump.cs:
+//   List<Player>: LMOIPODCHOL +0x158, DPFFPGAFGDK +0x160, DNCDEEJNHIA +0x570
+//   Dictionary<BEADLMGGGGL, Player>: +0x128, +0x130, +0x140, +0x150, +0x5D8, +0x5E0
+//   Dictionary<byte, Player>: DKCLHINMMFO +0x148
+//   JJJKAJNLCLC KINLLGLKICH +0x110 -> Dictionary<BEADLMGGGGL, Player> +0x18
+// IL2CPP v31 layouts verified from il2cpp_dumper headers + metadata:
+//   Il2CppArray data +0x20, max_length +0x18
+//   List<T>: _items +0x10, _size +0x18
+//   Dictionary: _entries +0x18, _count +0x20
+//   Entry<TKey,TValue>: hashCode +0x0, next +0x4, key +0x8, value aligned
+//   BEADLMGGGGL is 0x18 bytes -> Entry size 0x28, value at +0x20
+//   byte key -> Entry size 0x18, value at +0x10
+enum ESPPlayerContainerKind {
+    ESPPlayerContainerList = 0,
+    ESPPlayerContainerDictUid = 1,
+    ESPPlayerContainerDictByte = 2,
+};
+
+struct ESPPlayerContainerRef {
+    const char *label;
+    uint16_t offset;
+    uint16_t innerOffset;
+    uint8_t kind;
+};
+
+static const ESPPlayerContainerRef kMatchPlayerContainers[] = {
+    {"L158", 0x158, 0, ESPPlayerContainerList},
+    {"L160", 0x160, 0, ESPPlayerContainerList},
+    {"L570", 0x570, 0, ESPPlayerContainerList},
+    {"D128", 0x128, 0, ESPPlayerContainerDictUid},
+    {"D130", 0x130, 0, ESPPlayerContainerDictUid},
+    {"D140", 0x140, 0, ESPPlayerContainerDictUid},
+    {"D148", 0x148, 0, ESPPlayerContainerDictByte},
+    {"D150", 0x150, 0, ESPPlayerContainerDictUid},
+    {"D5D8", 0x5D8, 0, ESPPlayerContainerDictUid},
+    {"D5E0", 0x5E0, 0, ESPPlayerContainerDictUid},
+    {"K18", 0x110, 0x18, ESPPlayerContainerDictUid},
+};
+
+static void ESPDiagAppend(char *buf, size_t size, size_t *len, const char *text) {
+    if (buf == NULL || size == 0 || len == NULL || text == NULL) return;
+    size_t textLen = strlen(text);
+    size_t room = (*len < size - 1) ? (size - 1 - *len) : 0;
+    if (textLen > room) textLen = room;
+    if (textLen > 0) memcpy(buf + *len, text, textLen);
+    *len += textLen;
+    buf[*len] = '\0';
+}
+
+// Il2CppClass.parent is at +0x58 after image/gc_desc/name/namespaze and the
+// two inline Il2CppType values (byval_arg +0x20, this_arg +0x30; element_class
+// +0x40, castClass +0x48, declaringType +0x50). Accept the local player's
+// exact class, a subclass up to 4 levels down, or a class literally named
+// "Player".
+static bool ESPClassIsPlayer(uint64_t klass, uint64_t playerClass) {
+    uint64_t cur = klass;
+    for (int depth = 0; depth < 5; depth++) {
+        if (!isVaildPtr((long)cur)) return false;
+        if (playerClass != 0 && cur == playerClass) return true;
+        char name[32] = {0};
+        if (ESPReadIl2CppClassName(cur, name, sizeof(name)) && strcmp(name, "Player") == 0) {
+            return true;
+        }
+        uint64_t parent = 0;
+        if (!ESPReadRaw(cur + 0x58, &parent, sizeof(parent))) return false;
+        cur = parent;
+    }
+    return false;
+}
+
+static int ESPAppendUniquePlayer(uint64_t *players, int count, int maxPlayers,
+                                 uint64_t candidate, uint64_t playerClass) {
+    if (count >= maxPlayers || !isVaildPtr((long)candidate)) return count;
+    for (int i = 0; i < count; i++) {
+        if (players[i] == candidate) return count;
+    }
+    uint64_t klass = ReadAddr<uint64_t>(candidate);
+    if (!ESPClassIsPlayer(klass, playerClass)) return count;
+    players[count++] = candidate;
+    return count;
+}
+
+static int ESPCollectContainerPlayers(uint64_t match, const ESPPlayerContainerRef *ref,
+                                      uint64_t playerClass, uint64_t *players, int count,
+                                      int maxPlayers, char *outToken, size_t tokenSize) {
+    if (outToken == NULL || tokenSize == 0) return count;
+    outToken[0] = '\0';
+
+    uint64_t container = ReadAddr<uint64_t>(match + ref->offset);
+    if (ref->innerOffset != 0) {
+        if (!isVaildPtr((long)container)) {
+            snprintf(outToken, tokenSize, "-");
+            return count;
+        }
+        container = ReadAddr<uint64_t>(container + ref->innerOffset);
+    }
+    if (!isVaildPtr((long)container)) {
+        snprintf(outToken, tokenSize, "-");
+        return count;
+    }
+
+    if (ref->kind == ESPPlayerContainerList) {
+        int headerCount = ReadAddr<int>(container + 0x18);
+        uint64_t items = ReadAddr<uint64_t>(container + 0x10);
+        int arrLen = isVaildPtr((long)items) ? ReadAddr<int>(items + 0x18) : -1;
+        if (headerCount < 0 || headerCount > 200 || !isVaildPtr((long)items) ||
+            arrLen <= 0 || arrLen > 100000) {
+            snprintf(outToken, tokenSize, "!");
+            return count;
+        }
+        int take = headerCount;
+        if (arrLen < take) take = arrLen;
+        if (take > 128) take = 128;
+        snprintf(outToken, tokenSize, "%d", headerCount);
+        if (take <= 0) return count;
+
+        uint64_t raw[128];
+        bool bulk = ESPReadRaw(items + 0x20, raw, (size_t)take * sizeof(uint64_t));
+        for (int i = 0; i < take && count < maxPlayers; i++) {
+            uint64_t candidate = bulk ? raw[i]
+                                      : ReadAddr<uint64_t>(items + 0x20 + (uint64_t)i * 8);
+            count = ESPAppendUniquePlayer(players, count, maxPlayers, candidate, playerClass);
+        }
+        return count;
+    }
+
+    const bool uidKey = (ref->kind == ESPPlayerContainerDictUid);
+    const int entrySize = uidKey ? 0x28 : 0x18;
+    const int valueOffset = uidKey ? 0x20 : 0x10;
+    int headerCount = ReadAddr<int>(container + 0x20);
+    uint64_t entries = ReadAddr<uint64_t>(container + 0x18);
+    int arrLen = isVaildPtr((long)entries) ? ReadAddr<int>(entries + 0x18) : -1;
+    if (headerCount < 0 || headerCount > 200 || !isVaildPtr((long)entries) ||
+        arrLen <= 0 || arrLen > 100000) {
+        snprintf(outToken, tokenSize, "!");
+        return count;
+    }
+    int take = arrLen < 128 ? arrLen : 128;
+    snprintf(outToken, tokenSize, "%d", headerCount);
+    if (take <= 0) return count;
+
+    uint8_t raw[128 * 0x28];
+    bool bulk = ESPReadRaw(entries + 0x20, raw, (size_t)take * (size_t)entrySize);
+    for (int i = 0; i < take && count < maxPlayers; i++) {
+        uint64_t candidate = 0;
+        if (bulk) {
+            memcpy(&candidate, raw + (size_t)i * (size_t)entrySize + (size_t)valueOffset,
+                   sizeof(candidate));
+        } else {
+            uint64_t addr = entries + 0x20 + (uint64_t)i * (uint64_t)entrySize +
+                            (uint64_t)valueOffset;
+            candidate = ReadAddr<uint64_t>(addr);
+        }
+        count = ESPAppendUniquePlayer(players, count, maxPlayers, candidate, playerClass);
+    }
+    return count;
+}
+
+int ESPCollectMatchPlayers(uint64_t match, uint64_t localPlayer,
+                           uint64_t *outPlayers, int maxPlayers,
+                           char *outDiag, size_t diagSize) {
+    if (outDiag != NULL && diagSize > 0) outDiag[0] = '\0';
+    if (outPlayers == NULL || maxPlayers <= 0) return 0;
+    if (maxPlayers > ESP_MAX_MATCH_PLAYERS) maxPlayers = ESP_MAX_MATCH_PLAYERS;
+    if (!isVaildPtr((long)match)) return 0;
+
+    uint64_t playerClass = 0;
+    if (isVaildPtr((long)localPlayer)) {
+        playerClass = ReadAddr<uint64_t>(localPlayer);
+        if (!isVaildPtr((long)playerClass)) playerClass = 0;
+    }
+
+    char diag[256] = {0};
+    size_t diagLen = 0;
+    ESPDiagAppend(diag, sizeof(diag), &diagLen, playerClass != 0 ? "cls=ok" : "cls=?");
+
+    int count = 0;
+    size_t containerCount = sizeof(kMatchPlayerContainers) / sizeof(kMatchPlayerContainers[0]);
+    for (size_t i = 0; i < containerCount; i++) {
+        char token[32] = {0};
+        count = ESPCollectContainerPlayers(match, &kMatchPlayerContainers[i], playerClass,
+                                           outPlayers, count, maxPlayers,
+                                           token, sizeof(token));
+        char piece[64];
+        snprintf(piece, sizeof(piece), " %s=%s", kMatchPlayerContainers[i].label,
+                 token[0] ? token : "?");
+        ESPDiagAppend(diag, sizeof(diag), &diagLen, piece);
+    }
+
+    if (outDiag != NULL && diagSize > 0) {
+        size_t n = strlen(diag);
+        if (n >= diagSize) n = diagSize - 1;
+        memcpy(outDiag, diag, n);
+        outDiag[n] = '\0';
+    }
+
+    static char lastDiag[256] = {0};
+    static int lastCount = -1;
+    if (count != lastCount || strcmp(lastDiag, diag) != 0) {
+        strncpy(lastDiag, diag, sizeof(lastDiag) - 1);
+        lastDiag[sizeof(lastDiag) - 1] = '\0';
+        lastCount = count;
+        NSLog(@"[Flork] match players=%d %s", count, diag);
+    }
+    return count;
 }

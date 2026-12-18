@@ -35,4 +35,12 @@ uint64_t ESPGetGameFacadeRVA(void);
 int ESPGetGameFacadeState(void);
 void ESPGetGameFacadeScanProgress(uint64_t *scannedBytes, uint64_t *totalBytes, uint64_t *probes);
 
+// Enumerates player collections on the 1.135.1 JMAGGLCNGIG match object
+// (lists and dictionaries from dump.cs) and returns unique objects whose
+// Il2CppClass is Player. outDiag receives a compact per-collection diagnostic.
+#define ESP_MAX_MATCH_PLAYERS 128
+int ESPCollectMatchPlayers(uint64_t match, uint64_t localPlayer,
+                           uint64_t *outPlayers, int maxPlayers,
+                           char *outDiag, size_t diagSize);
+
 #endif
