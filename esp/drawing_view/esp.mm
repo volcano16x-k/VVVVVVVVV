@@ -192,11 +192,47 @@ uint64_t Moudule_Base = 0;
         char targetStatus[256] = {0};
         ESPGetTargetStatusText(targetStatus, sizeof(targetStatus));
         NSString *target = [NSString stringWithUTF8String:targetStatus] ?: @"HUD active";
-        NSString *detail = @"Resolving GameFacade...";
-        if (ESPIsGameFacadeScanInProgress()) {
-            detail = @"Searching GameFacade (background scan)...";
-        } else if (ESPIsGameFacadeConfirmed()) {
-            detail = @"GameFacade ok; waiting for a match...";
+        int facadeState = ESPGetGameFacadeState();
+        uint64_t facadeRVA = ESPGetGameFacadeRVA();
+        bool confirmed = ESPIsGameFacadeConfirmed();
+        bool scanning = ESPIsGameFacadeScanInProgress();
+        NSString *detail = nil;
+
+        if (confirmed) {
+            if (facadeState == ESPGameFacadeStatePending) {
+                detail = [NSString stringWithFormat:@"GameFacade ok; waiting for static fields...\nslot 0x%llx",
+                          (unsigned long long)facadeRVA];
+            } else {
+                detail = [NSString stringWithFormat:@"GameFacade ok; waiting for a match...\nslot 0x%llx",
+                          (unsigned long long)facadeRVA];
+            }
+        } else if (scanning) {
+            // Progress advances every background chunk; refresh at most twice a
+            // second so the label and log do not churn every frame.
+            static CFTimeInterval lastScanStatusRefresh = 0;
+            CFTimeInterval now = CACurrentMediaTime();
+            if (lastScanStatusRefresh != 0 && now - lastScanStatusRefresh < 0.5) return;
+            lastScanStatusRefresh = now;
+            uint64_t scanned = 0, total = 0, probes = 0;
+            ESPGetGameFacadeScanProgress(&scanned, &total, &probes);
+            detail = [NSString stringWithFormat:@"Searching GameFacade (background scan)...\n%.1f / %.1f MB, %llu probes",
+                      (double)scanned / 1048576.0, (double)total / 1048576.0,
+                      (unsigned long long)probes];
+        } else if (facadeState == ESPGameFacadeStateUninitialized) {
+            detail = [NSString stringWithFormat:@"Resolving GameFacade...\nwaiting for IL2CPP metadata (slot 0x%llx)",
+                      (unsigned long long)facadeRVA];
+        } else if (facadeState == ESPGameFacadeStateWrongClass) {
+            detail = [NSString stringWithFormat:@"GameFacade slot mismatch\nslot 0x%llx is not GameFacade",
+                      (unsigned long long)facadeRVA];
+        } else if (facadeState == ESPGameFacadeStatePending) {
+            detail = [NSString stringWithFormat:@"GameFacade class ok; waiting for static fields...\nslot 0x%llx",
+                      (unsigned long long)facadeRVA];
+        } else if (facadeState == ESPGameFacadeStateInvalid) {
+            detail = [NSString stringWithFormat:@"Resolving GameFacade...\nslot 0x%llx unreadable",
+                      (unsigned long long)facadeRVA];
+        } else {
+            detail = [NSString stringWithFormat:@"Resolving GameFacade...\nslot 0x%llx state %d",
+                      (unsigned long long)facadeRVA, facadeState];
         }
         [self updateStatusText:[NSString stringWithFormat:@"%@\n%@", target, detail]];
         return;

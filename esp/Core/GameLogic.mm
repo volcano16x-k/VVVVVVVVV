@@ -11,19 +11,39 @@
 
 #pragma mark - Runtime offset resolution
 
-// UNRESOLVED: 0x9985B70 is the legacy GameFacade TypeInfo global RVA. dump.cs
-// is fields-only and cannot provide a binary data symbol RVA. It remains the
-// first candidate; if it fails validation, the runtime scan below finds the
-// 1.135.1 RVA.
+// 1.135.1 GameFacade TypeInfo metadata usage slot. global-metadata.dat (v31)
+// has a single TypeInfo metadata usage token 0x200115BB (type index 35549,
+// GameFacade byvalTypeIndex) at UnityFramework RVA 0xBA0F5A8 in __DATA,__data,
+// inside the contiguous metadataUsages table. IL2CPP replaces that token with
+// the GameFacade Il2CppClass* at runtime. dump.cs is fields-only, so this RVA
+// comes from the shipped 1.135.1 UnityFramework + global-metadata.dat pair and
+// is verified at runtime by checking Il2CppClass.name == "GameFacade".
+static const uint64_t kGameFacadeTypeInfoRVA = 0xBA0F5A8;
+static const uint64_t kGameFacadeTypeInfoToken = 0x200115BBULL;
+
+// UNRESOLVED: 0x9985B70 was the legacy GameFacade TypeInfo global RVA. In
+// 1.135.1 it falls inside __text and the class-name check rejects it; kept only
+// as an explicitly marked fallback candidate before the runtime scan.
 static const uint64_t kLegacyGameFacadeRVA = 0x9985B70;
 
-static std::atomic<uint64_t> gGameFacadeRVA(kLegacyGameFacadeRVA);
+static const uint64_t kGameFacadeCandidateRVAs[] = {
+    kGameFacadeTypeInfoRVA,
+    kLegacyGameFacadeRVA,
+};
+static const size_t kGameFacadeCandidateCount =
+    sizeof(kGameFacadeCandidateRVAs) / sizeof(kGameFacadeCandidateRVAs[0]);
+
+static std::atomic<uint64_t> gGameFacadeRVA(kGameFacadeTypeInfoRVA);
 static std::atomic<bool> gGameFacadeConfirmed(false);
 static std::atomic<bool> gGameFacadeScanInProgress(false);
+static std::atomic<int> gGameFacadeState(ESPGameFacadeStateInvalid);
 static std::atomic<uint64_t> gPendingGameFacadeRVA(0);
 static std::atomic<uint64_t> gPendingGameFacadeGeneration(0);
 static std::atomic<int> gGameFacadeScanFailures(0);
 static std::atomic<double> gNextGameFacadeScanTime(0.0);
+static std::atomic<uint64_t> gGameFacadeScanScannedBytes(0);
+static std::atomic<uint64_t> gGameFacadeScanTotalBytes(0);
+static std::atomic<uint64_t> gGameFacadeScanProbes(0);
 static uint64_t gResolverGeneration = 0;
 
 // Player ITransformNode fields from 1.135.1 dump.cs (TypeDef 32128). Only fields
@@ -73,57 +93,166 @@ static bool ESPReadCameraMatrix(uint64_t camera, float *outMatrix) {
     return true;
 }
 
-enum ESPGameFacadeState {
-    ESPGameFacadeInvalid = 0,
-    ESPGameFacadeNoMatch = 1,
-    ESPGameFacadeMatchIncomplete = 2,
-    ESPGameFacadeReady = 3,
-};
+static const char *ESPGameFacadeStateName(int state) {
+    switch (state) {
+        case ESPGameFacadeStateInvalid: return "invalid";
+        case ESPGameFacadeStateUninitialized: return "uninitialized";
+        case ESPGameFacadeStateWrongClass: return "wrong-class";
+        case ESPGameFacadeStatePending: return "pending-static-fields";
+        case ESPGameFacadeStateNoMatch: return "lobby-no-match";
+        case ESPGameFacadeStateMatchIncomplete: return "match-incomplete";
+        case ESPGameFacadeStateReady: return "ready";
+        default: return "unknown";
+    }
+}
+
+static void ESPNoteGameFacadeState(int state, uint64_t rva, const char *className) {
+    int previous = gGameFacadeState.exchange(state);
+    if (previous == state) return;
+    if (className != NULL && className[0] != '\0') {
+        NSLog(@"[Flork] GameFacade state %s -> %s (rva=0x%llx class=%s)",
+              ESPGameFacadeStateName(previous), ESPGameFacadeStateName(state),
+              (unsigned long long)rva, className);
+    } else {
+        NSLog(@"[Flork] GameFacade state %s -> %s (rva=0x%llx)",
+              ESPGameFacadeStateName(previous), ESPGameFacadeStateName(state),
+              (unsigned long long)rva);
+    }
+}
+
+// Reads a NUL-terminated target string. Class names live in __TEXT,__cstring
+// and are short; reads are chunked and shrink on page boundaries so a failed
+// bulk read never rejects a valid short name.
+static bool ESPReadTargetCString(uint64_t addr, char *out, size_t outSize) {
+    if (out == NULL || outSize == 0) return false;
+    out[0] = '\0';
+    if (!isVaildPtr((long)addr)) return false;
+
+    size_t limit = outSize - 1;
+    if (limit > 63) limit = 63;
+    size_t pos = 0;
+    while (pos < limit) {
+        char chunk[16];
+        size_t remaining = limit - pos;
+        size_t chunkLen = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+        // Ask for one extra byte when possible so the NUL arrives with the chunk.
+        size_t readLen = chunkLen < sizeof(chunk) ? (chunkLen + 1) : chunkLen;
+        bool gotChunk = false;
+        while (readLen >= 1) {
+            if (ESPReadRaw(addr + pos, chunk, readLen)) {
+                gotChunk = true;
+                break;
+            }
+            readLen /= 2;
+        }
+        if (!gotChunk) return false;
+
+        for (size_t i = 0; i < readLen; i++) {
+            char c = chunk[i];
+            if (c == '\0') {
+                out[pos] = '\0';
+                return true;
+            }
+            out[pos++] = c;
+            if (pos >= limit) {
+                out[pos] = '\0';
+                return false;
+            }
+        }
+    }
+    out[pos] = '\0';
+    return false;
+}
+
+// Il2CppClass layout (Unity 2022.3 / metadata v31):
+//   +0x00 image, +0x08 gc_desc, +0x10 name (const char*), ...
+static bool ESPReadIl2CppClassName(uint64_t typeInfo, char *outName, size_t outNameSize) {
+    if (outName == NULL || outNameSize == 0) return false;
+    outName[0] = '\0';
+    if (!isVaildPtr((long)typeInfo)) return false;
+
+    uint64_t namePtr = 0;
+    if (!ESPReadRaw(typeInfo + 0x10, &namePtr, sizeof(namePtr))) return false;
+    if (!isVaildPtr((long)namePtr)) return false;
+    return ESPReadTargetCString(namePtr, outName, outNameSize);
+}
 
 // Field offsets used here are from 1.135.1 dump.cs:
-//   GameFacade.CurrentMatchGame static +0x8
+//   GameFacade.CurrentMatchGame static +0x8 (Il2CppClass.static_fields at +0xB8)
 //   MatchGame.m_Match +0x90
 //   MatchGame.m_CameraControllerManager +0xD8
 //   CameraControllerManager.EKIPKGNKILM +0x20, LBHAFMEPGCO +0x28
 //   JMAGGLCNGIG.MHJCLOPOBAA (local Player) +0xD8
-static int ESPProbeTypeInfo(uint64_t typeInfo, uint64_t *outMatchGame) {
-    if (!isVaildPtr((long)typeInfo)) return ESPGameFacadeInvalid;
+static int ESPProbeTypeInfo(uint64_t typeInfo, uint64_t *outMatchGame,
+                            char *outClassName, size_t outClassNameSize) {
+    if (outMatchGame != NULL) *outMatchGame = 0;
+    if (outClassName != NULL && outClassNameSize > 0) outClassName[0] = '\0';
+    if (!isVaildPtr((long)typeInfo)) return ESPGameFacadeStateInvalid;
 
-    uint64_t staticBlock = ReadAddr<uint64_t>(typeInfo + 0xB8);
-    if (!isVaildPtr((long)staticBlock)) return ESPGameFacadeInvalid;
+    char className[32] = {0};
+    if (!ESPReadIl2CppClassName(typeInfo, className, sizeof(className))) {
+        return ESPGameFacadeStateInvalid;
+    }
+    if (outClassName != NULL && outClassNameSize > 0) {
+        size_t copyLen = strlen(className);
+        if (copyLen >= outClassNameSize) copyLen = outClassNameSize - 1;
+        memcpy(outClassName, className, copyLen);
+        outClassName[copyLen] = '\0';
+    }
+    if (strcmp(className, "GameFacade") != 0) {
+        return ESPGameFacadeStateWrongClass;
+    }
 
-    uint64_t matchGame = ReadAddr<uint64_t>(staticBlock + 0x8);
+    uint64_t staticBlock = 0;
+    if (!ESPReadRaw(typeInfo + 0xB8, &staticBlock, sizeof(staticBlock)) ||
+        !isVaildPtr((long)staticBlock)) {
+        return ESPGameFacadeStatePending;
+    }
+
+    uint64_t matchGame = 0;
+    if (!ESPReadRaw(staticBlock + 0x8, &matchGame, sizeof(matchGame))) {
+        return ESPGameFacadeStatePending;
+    }
     if (outMatchGame != NULL) *outMatchGame = matchGame;
-    if (!isVaildPtr((long)matchGame)) return ESPGameFacadeNoMatch;
+    if (!isVaildPtr((long)matchGame)) return ESPGameFacadeStateNoMatch;
 
     uint64_t match = ReadAddr<uint64_t>(matchGame + 0x90);
-    if (!isVaildPtr((long)match)) return ESPGameFacadeMatchIncomplete;
+    if (!isVaildPtr((long)match)) return ESPGameFacadeStateMatchIncomplete;
 
     uint64_t cameraManager = ReadAddr<uint64_t>(matchGame + 0xD8);
-    if (!isVaildPtr((long)cameraManager)) return ESPGameFacadeMatchIncomplete;
+    if (!isVaildPtr((long)cameraManager)) return ESPGameFacadeStateMatchIncomplete;
 
     uint64_t localPlayer = ReadAddr<uint64_t>(match + 0xD8);
-    if (!isVaildPtr((long)localPlayer)) return ESPGameFacadeMatchIncomplete;
+    if (!isVaildPtr((long)localPlayer)) return ESPGameFacadeStateMatchIncomplete;
 
     uint64_t camera = ReadAddr<uint64_t>(cameraManager + 0x20);
     if (!isVaildPtr((long)camera)) {
         camera = ReadAddr<uint64_t>(cameraManager + 0x28);
     }
-    if (!isVaildPtr((long)camera)) return ESPGameFacadeMatchIncomplete;
-    if (!ESPReadCameraMatrix(camera, NULL)) return ESPGameFacadeMatchIncomplete;
+    if (!isVaildPtr((long)camera)) return ESPGameFacadeStateMatchIncomplete;
+    if (!ESPReadCameraMatrix(camera, NULL)) return ESPGameFacadeStateMatchIncomplete;
 
-    return ESPGameFacadeReady;
+    return ESPGameFacadeStateReady;
 }
 
-static int ESPProbeGameFacadeRVA(uint64_t moduleBase, uint64_t rva, uint64_t *outMatchGame) {
+static int ESPProbeGameFacadeRVA(uint64_t moduleBase, uint64_t rva, uint64_t *outMatchGame,
+                                 char *outClassName, size_t outClassNameSize) {
     if (outMatchGame != NULL) *outMatchGame = 0;
-    if (moduleBase == 0 || rva == 0) return ESPGameFacadeInvalid;
+    if (outClassName != NULL && outClassNameSize > 0) outClassName[0] = '\0';
+    if (moduleBase == 0 || rva == 0) return ESPGameFacadeStateInvalid;
 
-    uint64_t typeInfo = 0;
-    if (!ESPReadRaw(moduleBase + rva, &typeInfo, sizeof(typeInfo))) {
-        return ESPGameFacadeInvalid;
+    uint64_t rawSlot = 0;
+    if (!ESPReadRaw(moduleBase + rva, &rawSlot, sizeof(rawSlot))) {
+        return ESPGameFacadeStateInvalid;
     }
-    return ESPProbeTypeInfo(typeInfo, outMatchGame);
+    if (rva == kGameFacadeTypeInfoRVA && rawSlot == kGameFacadeTypeInfoToken) {
+        // IL2CPP has not run its metadata usage initialization yet.
+        return ESPGameFacadeStateUninitialized;
+    }
+    if (!isVaildPtr((long)rawSlot)) {
+        return ESPGameFacadeStateInvalid;
+    }
+    return ESPProbeTypeInfo(rawSlot, outMatchGame, outClassName, outClassNameSize);
 }
 
 static uint64_t ESPScanGameFacadeGlobal(uint64_t moduleBase, uint64_t generation) {
@@ -137,6 +266,9 @@ static uint64_t ESPScanGameFacadeGlobal(uint64_t moduleBase, uint64_t generation
 
     uint64_t totalBytes = 0;
     for (size_t i = 0; i < rangeCount; i++) totalBytes += sizes[i];
+    gGameFacadeScanTotalBytes.store(totalBytes);
+    gGameFacadeScanScannedBytes.store(0);
+    gGameFacadeScanProbes.store(0);
     NSLog(@"[Flork] GameFacade scan start: ranges=%zu bytes=%llu", rangeCount,
           (unsigned long long)totalBytes);
 
@@ -179,21 +311,32 @@ static uint64_t ESPScanGameFacadeGlobal(uint64_t moduleBase, uint64_t generation
                 seen[seenSlot] = candidateTypeInfo;
 
                 probes++;
-                if (ESPProbeTypeInfo(candidateTypeInfo, NULL) == ESPGameFacadeReady) {
+                // Accept any slot holding a name-verified GameFacade Il2CppClass*,
+                // including in the lobby where CurrentMatchGame is still null.
+                int candidateState = ESPProbeTypeInfo(candidateTypeInfo, NULL, NULL, 0);
+                if (candidateState >= ESPGameFacadeStatePending) {
                     uint64_t rva = (current + offset) - moduleBase;
-                    NSLog(@"[Flork] GameFacade TypeInfo global RVA=0x%llx slot=0x%llx "
-                          @"probes=%llu scanned=%llu",
+                    NSLog(@"[Flork] GameFacade class verified by scan: RVA=0x%llx slot=0x%llx "
+                          @"state=%s probes=%llu scanned=%llu",
                           (unsigned long long)rva,
                           (unsigned long long)(current + offset),
+                          ESPGameFacadeStateName(candidateState),
                           (unsigned long long)probes,
                           (unsigned long long)scannedBytes);
+                    gGameFacadeScanScannedBytes.store(scannedBytes);
+                    gGameFacadeScanProbes.store(probes);
                     return rva;
                 }
             }
+
+            gGameFacadeScanScannedBytes.store(scannedBytes);
+            gGameFacadeScanProbes.store(probes);
         }
     }
 
-    NSLog(@"[Flork] GameFacade scan finished without a match (scanned=%llu probes=%llu)",
+    gGameFacadeScanScannedBytes.store(scannedBytes);
+    gGameFacadeScanProbes.store(probes);
+    NSLog(@"[Flork] GameFacade scan finished without a class match (scanned=%llu probes=%llu)",
           (unsigned long long)scannedBytes, (unsigned long long)probes);
     return 0;
 }
@@ -210,6 +353,9 @@ static void ESPRequestGameFacadeScan(uint64_t moduleBase) {
 
     uint64_t generation = ESPGetTargetGeneration();
     gNextGameFacadeScanTime.store(now + 5.0);
+    gGameFacadeScanScannedBytes.store(0);
+    gGameFacadeScanTotalBytes.store(0);
+    gGameFacadeScanProbes.store(0);
     NSLog(@"[Flork] requesting GameFacade runtime scan (base=0x%llx)",
           (unsigned long long)moduleBase);
 
@@ -249,8 +395,12 @@ static void ESPResetResolverStateIfNeeded(void) {
     if (generation == gResolverGeneration) return;
 
     gResolverGeneration = generation;
-    gGameFacadeRVA.store(kLegacyGameFacadeRVA);
+    gGameFacadeRVA.store(kGameFacadeTypeInfoRVA);
     gGameFacadeConfirmed.store(false);
+    gGameFacadeState.store(ESPGameFacadeStateInvalid);
+    gGameFacadeScanScannedBytes.store(0);
+    gGameFacadeScanTotalBytes.store(0);
+    gGameFacadeScanProbes.store(0);
     gPendingGameFacadeRVA.store(0);
     gPendingGameFacadeGeneration.store(0);
     gGameFacadeScanFailures.store(0);
@@ -261,6 +411,18 @@ static void ESPResetResolverStateIfNeeded(void) {
 }
 
 #pragma mark - Function Game
+
+static uint64_t ESPConfirmGameFacadeCandidate(uint64_t rva, int state, uint64_t matchGame,
+                                              const char *className) {
+    gGameFacadeRVA.store(rva);
+    gGameFacadeConfirmed.store(true);
+    gGameFacadeScanFailures.store(0);
+    gNextGameFacadeScanTime.store(0.0);
+    ESPNoteGameFacadeState(state, rva, className);
+    NSLog(@"[Flork] GameFacade confirmed by class name RVA=0x%llx state=%s",
+          (unsigned long long)rva, ESPGameFacadeStateName(state));
+    return isVaildPtr((long)matchGame) ? matchGame : 0;
+}
 
 uint64_t getMatchGame(uint64_t Moudule_Base) {
     if (Moudule_Base == 0) return 0;
@@ -273,9 +435,25 @@ uint64_t getMatchGame(uint64_t Moudule_Base) {
             uint64_t pendingRVA = gPendingGameFacadeRVA.load();
             gPendingGameFacadeGeneration.store(0);
             if (pendingRVA != 0) {
-                gGameFacadeRVA.store(pendingRVA);
-                NSLog(@"[Flork] consuming scanned GameFacade RVA=0x%llx",
-                      (unsigned long long)pendingRVA);
+                // Verify the scanned slot again on the main path before use.
+                uint64_t pendingMatchGame = 0;
+                char pendingClassName[32] = {0};
+                int pendingState = ESPProbeGameFacadeRVA(Moudule_Base, pendingRVA,
+                                                         &pendingMatchGame,
+                                                         pendingClassName,
+                                                         sizeof(pendingClassName));
+                if (pendingState >= ESPGameFacadeStatePending) {
+                    NSLog(@"[Flork] consuming scanned GameFacade RVA=0x%llx state=%s",
+                          (unsigned long long)pendingRVA,
+                          ESPGameFacadeStateName(pendingState));
+                    return ESPConfirmGameFacadeCandidate(pendingRVA, pendingState,
+                                                         pendingMatchGame,
+                                                         pendingClassName);
+                }
+                NSLog(@"[Flork] scanned GameFacade RVA=0x%llx rejected (state=%s class=%s)",
+                      (unsigned long long)pendingRVA,
+                      ESPGameFacadeStateName(pendingState),
+                      pendingClassName[0] ? pendingClassName : "?");
             }
         }
     }
@@ -284,45 +462,107 @@ uint64_t getMatchGame(uint64_t Moudule_Base) {
     bool confirmed = gGameFacadeConfirmed.load();
 
     if (confirmed) {
-        // The RVA was already validated by the full chain for this target
-        // generation. Only re-read the cheap chain on frame ticks; the full
-        // camera/player validation is reserved for initial confirmation.
+        // Confirmed by class name for this target generation. Re-read only the
+        // slot -> Il2CppClass -> static_fields chain each frame; the class name
+        // cannot change while the same game process is alive.
         uint64_t typeInfo = 0;
         bool ok = ESPReadRaw(Moudule_Base + rva, &typeInfo, sizeof(typeInfo)) &&
                   isVaildPtr((long)typeInfo);
-        uint64_t staticBlock = ok ? ReadAddr<uint64_t>(typeInfo + 0xB8) : 0;
-        ok = ok && isVaildPtr((long)staticBlock);
+        uint64_t staticBlock = 0;
+        if (ok) {
+            ok = ESPReadRaw(typeInfo + 0xB8, &staticBlock, sizeof(staticBlock)) &&
+                 isVaildPtr((long)staticBlock);
+        }
         if (!ok) {
-            NSLog(@"[Flork] cached GameFacade RVA 0x%llx became invalid; rescanning",
+            NSLog(@"[Flork] confirmed GameFacade slot RVA=0x%llx became invalid; rescanning",
                   (unsigned long long)rva);
             gGameFacadeConfirmed.store(false);
-            gGameFacadeRVA.store(kLegacyGameFacadeRVA);
+            gGameFacadeRVA.store(kGameFacadeTypeInfoRVA);
             gPendingGameFacadeGeneration.store(0);
             gGameFacadeScanFailures.store(0);
             gNextGameFacadeScanTime.store(0.0);
+            ESPNoteGameFacadeState(ESPGameFacadeStateInvalid, kGameFacadeTypeInfoRVA, NULL);
             ESPRequestGameFacadeScan(Moudule_Base);
             return 0;
         }
-        uint64_t matchGame = ReadAddr<uint64_t>(staticBlock + 0x8);
-        return isVaildPtr((long)matchGame) ? matchGame : 0;
-    }
 
-    uint64_t matchGame = 0;
-    int state = ESPProbeGameFacadeRVA(Moudule_Base, rva, &matchGame);
-    if (state == ESPGameFacadeReady) {
-        gGameFacadeConfirmed.store(true);
-        gGameFacadeScanFailures.store(0);
-        gNextGameFacadeScanTime.store(0.0);
-        NSLog(@"[Flork] GameFacade global confirmed RVA=0x%llx",
-              (unsigned long long)rva);
+        uint64_t matchGame = 0;
+        if (!ESPReadRaw(staticBlock + 0x8, &matchGame, sizeof(matchGame)) ||
+            !isVaildPtr((long)matchGame)) {
+            // Lobby: GameFacade class is confirmed but no match is running.
+            ESPNoteGameFacadeState(ESPGameFacadeStateNoMatch, rva, NULL);
+            return 0;
+        }
+        if (gGameFacadeState.load() == ESPGameFacadeStateNoMatch ||
+            gGameFacadeState.load() == ESPGameFacadeStatePending) {
+            ESPNoteGameFacadeState(ESPGameFacadeStateMatchIncomplete, rva, NULL);
+        }
         return matchGame;
     }
 
-    // The active candidate is not proven yet. Scan in the background; if the
-    // game is in a match this finds the 1.135.1 global without blocking UI.
-    ESPRequestGameFacadeScan(Moudule_Base);
+    // Not confirmed yet: probe the active candidate first (primary known slot
+    // unless a scan/fallback put another RVA there).
+    uint64_t matchGame = 0;
+    char className[32] = {0};
+    int state = ESPProbeGameFacadeRVA(Moudule_Base, rva, &matchGame,
+                                      className, sizeof(className));
+    if (state >= ESPGameFacadeStatePending) {
+        return ESPConfirmGameFacadeCandidate(rva, state, matchGame, className);
+    }
 
-    if (state == ESPGameFacadeMatchIncomplete) return matchGame;
+    // A stale fallback/scan RVA failed; always retry the primary known slot.
+    if (rva != kGameFacadeTypeInfoRVA) {
+        rva = kGameFacadeTypeInfoRVA;
+        gGameFacadeRVA.store(rva);
+        matchGame = 0;
+        className[0] = '\0';
+        state = ESPProbeGameFacadeRVA(Moudule_Base, rva, &matchGame,
+                                      className, sizeof(className));
+        if (state >= ESPGameFacadeStatePending) {
+            return ESPConfirmGameFacadeCandidate(rva, state, matchGame, className);
+        }
+    }
+
+    if (state == ESPGameFacadeStateUninitialized) {
+        // The slot still holds the encoded TypeInfo token; IL2CPP has not
+        // initialized metadataUsages yet. Waiting is cheaper than scanning.
+        ESPNoteGameFacadeState(state, rva, NULL);
+        return 0;
+    }
+
+    ESPNoteGameFacadeState(state, rva, className);
+    int reportedState = state;
+    uint64_t reportedRVA = rva;
+
+    // Try the remaining fallback candidates in order.
+    for (size_t i = 0; i < kGameFacadeCandidateCount; i++) {
+        uint64_t candidateRVA = kGameFacadeCandidateRVAs[i];
+        if (candidateRVA == rva) continue;
+        uint64_t candidateMatchGame = 0;
+        char candidateClassName[32] = {0};
+        int candidateState = ESPProbeGameFacadeRVA(Moudule_Base, candidateRVA,
+                                                   &candidateMatchGame,
+                                                   candidateClassName,
+                                                   sizeof(candidateClassName));
+        if (candidateState >= ESPGameFacadeStatePending) {
+            return ESPConfirmGameFacadeCandidate(candidateRVA, candidateState,
+                                                 candidateMatchGame,
+                                                 candidateClassName);
+        }
+        if (reportedState == ESPGameFacadeStateInvalid &&
+            candidateState != ESPGameFacadeStateInvalid) {
+            reportedState = candidateState;
+            reportedRVA = candidateRVA;
+        }
+    }
+
+    if (reportedState != state) {
+        ESPNoteGameFacadeState(reportedState, reportedRVA, NULL);
+    }
+
+    // Neither candidate matched. Search writable UnityFramework data in the
+    // background, accepting a class-name match even while still in the lobby.
+    ESPRequestGameFacadeScan(Moudule_Base);
     return 0;
 }
 
@@ -517,4 +757,14 @@ bool ESPIsGameFacadeScanInProgress(void) {
 
 uint64_t ESPGetGameFacadeRVA(void) {
     return gGameFacadeRVA.load();
+}
+
+int ESPGetGameFacadeState(void) {
+    return gGameFacadeState.load();
+}
+
+void ESPGetGameFacadeScanProgress(uint64_t *scannedBytes, uint64_t *totalBytes, uint64_t *probes) {
+    if (scannedBytes != NULL) *scannedBytes = gGameFacadeScanScannedBytes.load();
+    if (totalBytes != NULL) *totalBytes = gGameFacadeScanTotalBytes.load();
+    if (probes != NULL) *probes = gGameFacadeScanProbes.load();
 }

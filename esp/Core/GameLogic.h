@@ -19,8 +19,20 @@ int get_CurHP(uint64_t Player);
 int get_MaxHP(uint64_t Player);
 bool isLocalTeamMate(uint64_t localPlayer, uint64_t Player);
 
+enum ESPGameFacadeState {
+    ESPGameFacadeStateInvalid = 0,          // slot unreadable / not a class pointer
+    ESPGameFacadeStateUninitialized = 1,    // known slot still holds the TypeInfo token
+    ESPGameFacadeStateWrongClass = 2,       // slot value is not a GameFacade Il2CppClass*
+    ESPGameFacadeStatePending = 3,          // GameFacade verified; static_fields not ready
+    ESPGameFacadeStateNoMatch = 4,          // GameFacade verified; CurrentMatchGame null (lobby)
+    ESPGameFacadeStateMatchIncomplete = 5,  // CurrentMatchGame set; match chain not ready
+    ESPGameFacadeStateReady = 6,            // full match/camera/player chain validated
+};
+
 bool ESPIsGameFacadeConfirmed(void);
 bool ESPIsGameFacadeScanInProgress(void);
 uint64_t ESPGetGameFacadeRVA(void);
+int ESPGetGameFacadeState(void);
+void ESPGetGameFacadeScanProgress(uint64_t *scannedBytes, uint64_t *totalBytes, uint64_t *probes);
 
 #endif
