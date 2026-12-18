@@ -64,32 +64,181 @@ static int gHeadNodeOffset = 0;
 static int gToeNodeOffset = 0;
 static CFAbsoluteTime gLastBoneResolveAttempt = 0;
 static CFAbsoluteTime gLastBoneCandidateLog = 0;
+static CFAbsoluteTime gLastBoneFailureLog = 0;
 
 static void ESPResetBoneCache(void) {
     gHeadNodeOffset = 0;
     gToeNodeOffset = 0;
     gLastBoneResolveAttempt = 0;
     gLastBoneCandidateLog = 0;
+    gLastBoneFailureLog = 0;
+}
+
+// UNRESOLVED native Camera view-projection matrix offsets (not in dump.cs):
+// Unity 2022.3 native Camera stores viewProjectionMatrix at +0x100 (verified
+// external Unity 2022.x runtime layout research); +0xD8 is the legacy offset
+// used by the older upstream Free Fire source and is kept only as an explicit
+// fallback. A candidate is accepted only if it validates as a projective
+// matrix (finite values, unit clip-w row); if both fail, the first 0x300 bytes
+// of the native Camera object are scanned for a validated matrix.
+// managed Camera +0x10 -> native Camera (m_CachedPtr).
+static const uint32_t kCameraMatrixCandidateOffsets[] = { 0x100, 0xD8 };
+static uint64_t gCameraMatrixNative = 0;
+static uint32_t gCameraMatrixOffset = 0;
+static CFAbsoluteTime gLastCameraMatrixFailLog = 0;
+static bool gCameraMatrixScanLogged = false;
+
+static bool ESPIsFiniteMatrix(const float m[16]) {
+    for (int i = 0; i < 16; i++) {
+        if (!isfinite(m[i]) || fabsf(m[i]) > 1000000.0f) return false;
+    }
+    return true;
+}
+
+static float ESPMatrixRow3Length(const float m[16]) {
+    return sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+}
+
+// A perspective view-projection matrix maps clip.w to view-space depth, so the
+// row (m[3], m[7], m[11], m[15]) is [forward, -dot(forward, camPos)] and its
+// xyz part has unit length. Projection-only / rigid matrices fail this test or
+// rank lower because they lack the camera-position contribution.
+static bool ESPMatrixLooksProjective(const float m[16], float *outRow3) {
+    if (!ESPIsFiniteMatrix(m)) return false;
+    float row3 = ESPMatrixRow3Length(m);
+    if (outRow3 != NULL) *outRow3 = row3;
+    if (!(row3 > 0.80f && row3 < 1.25f)) return false;
+    int nonZero = 0;
+    for (int i = 0; i < 16; i++) {
+        if (fabsf(m[i]) > 0.000001f) nonZero++;
+    }
+    if (nonZero < 6) return false;
+    if (fabsf(m[0]) + fabsf(m[1]) + fabsf(m[4]) + fabsf(m[5]) < 0.0001f) return false;
+    return true;
+}
+
+static float ESPMatrixScore(const float m[16], float row3) {
+    float score = 1.0f - fabsf(row3 - 1.0f);
+    if (fabsf(m[12]) + fabsf(m[13]) > 0.0001f) score += 1.0f;
+    if (fabsf(m[15]) > 0.0001f) score += 0.5f;
+    return score;
+}
+
+static void ESPLogMatrixValues(const char *tag, uint64_t nativeCamera, uint32_t offset, const float m[16]) {
+    NSLog(@"[Flork] %s native=0x%llx off=0x%x m=[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]",
+          tag, (unsigned long long)nativeCamera, offset,
+          m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+          m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+}
+
+static bool ESPResolveNativeCameraViewProj(uint64_t nativeCamera, float outMatrix[16], uint32_t *outOffset) {
+    if (!isVaildPtr((long)nativeCamera)) return false;
+
+    float m[16];
+    // Reuse the resolved offset for this camera while it stays valid.
+    if (gCameraMatrixNative == nativeCamera && gCameraMatrixOffset != 0) {
+        if (ESPReadRaw(nativeCamera + gCameraMatrixOffset, m, sizeof(m)) &&
+            ESPMatrixLooksProjective(m, NULL)) {
+            if (outMatrix != NULL) memcpy(outMatrix, m, sizeof(m));
+            if (outOffset != NULL) *outOffset = gCameraMatrixOffset;
+            return true;
+        }
+    }
+
+    bool found = false;
+    uint32_t bestOffset = 0;
+    float bestMatrix[16];
+    memset(bestMatrix, 0, sizeof(bestMatrix));
+    float bestScore = -FLT_MAX;
+    float bestRow3 = 0.0f;
+    bool fromScan = false;
+
+    // 1. Explicit candidates in preference order (0x100 first).
+    for (size_t i = 0; i < sizeof(kCameraMatrixCandidateOffsets) / sizeof(kCameraMatrixCandidateOffsets[0]); i++) {
+        uint32_t off = kCameraMatrixCandidateOffsets[i];
+        if (!ESPReadRaw(nativeCamera + off, m, sizeof(m))) continue;
+        float row3 = 0.0f;
+        if (!ESPMatrixLooksProjective(m, &row3)) continue;
+        float score = ESPMatrixScore(m, row3);
+        if (!found || score > bestScore) {
+            found = true;
+            bestOffset = off;
+            memcpy(bestMatrix, m, sizeof(bestMatrix));
+            bestScore = score;
+            bestRow3 = row3;
+        }
+    }
+
+    // 2. Bounded scan of the native Camera object if the known offsets failed.
+    if (!found) {
+        int scanMatches = 0;
+        for (uint32_t off = 0x40; off <= 0x300; off += 8) {
+            bool isKnown = false;
+            for (size_t i = 0; i < sizeof(kCameraMatrixCandidateOffsets) / sizeof(kCameraMatrixCandidateOffsets[0]); i++) {
+                if (kCameraMatrixCandidateOffsets[i] == off) isKnown = true;
+            }
+            if (isKnown) continue;
+            if (!ESPReadRaw(nativeCamera + off, m, sizeof(m))) continue;
+            float row3 = 0.0f;
+            if (!ESPMatrixLooksProjective(m, &row3)) continue;
+            scanMatches++;
+            float score = ESPMatrixScore(m, row3);
+            if (!found || score > bestScore) {
+                found = true;
+                bestOffset = off;
+                memcpy(bestMatrix, m, sizeof(bestMatrix));
+                bestScore = score;
+                bestRow3 = row3;
+                fromScan = true;
+            }
+        }
+        if (found && !gCameraMatrixScanLogged) {
+            gCameraMatrixScanLogged = true;
+            NSLog(@"[Flork] camera matrix found by scan (matches=%d) off=0x%x row3=%.3f",
+                  scanMatches, bestOffset, bestRow3);
+        }
+    }
+
+    if (!found) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (gLastCameraMatrixFailLog == 0 || now - gLastCameraMatrixFailLog >= 5.0) {
+            gLastCameraMatrixFailLog = now;
+            float sample100[4] = {0}, sampleD8[4] = {0};
+            bool ok100 = ESPReadRaw(nativeCamera + 0x100, sample100, sizeof(sample100));
+            bool okD8 = ESPReadRaw(nativeCamera + 0xD8, sampleD8, sizeof(sampleD8));
+            NSLog(@"[Flork] camera matrix unresolved native=0x%llx "
+                  @"0x100(ok=%d %.3f %.3f %.3f %.3f row3=?) "
+                  @"0xD8(ok=%d %.3f %.3f %.3f %.3f)",
+                  (unsigned long long)nativeCamera, ok100 ? 1 : 0,
+                  sample100[0], sample100[1], sample100[2], sample100[3],
+                  okD8 ? 1 : 0, sampleD8[0], sampleD8[1], sampleD8[2], sampleD8[3]);
+        }
+        return false;
+    }
+
+    bool changed = (nativeCamera != gCameraMatrixNative || bestOffset != gCameraMatrixOffset);
+    gCameraMatrixNative = nativeCamera;
+    gCameraMatrixOffset = bestOffset;
+    gLastCameraMatrixFailLog = 0;
+    if (changed) {
+        char tag[64];
+        snprintf(tag, sizeof(tag), "camera matrix %s row3=%.3f", fromScan ? "scan" : "selected", bestRow3);
+        ESPLogMatrixValues(tag, nativeCamera, bestOffset, bestMatrix);
+    }
+    if (outMatrix != NULL) memcpy(outMatrix, bestMatrix, sizeof(bestMatrix));
+    if (outOffset != NULL) *outOffset = bestOffset;
+    return true;
 }
 
 static bool ESPReadCameraMatrix(uint64_t camera, float *outMatrix) {
     if (!isVaildPtr((long)camera)) return false;
-    uint64_t nativeCamera = ReadAddr<uint64_t>(camera + 0x10);
-    if (!isVaildPtr((long)nativeCamera)) return false;
-
-    uint64_t matrixAddr = nativeCamera + 0xD8;
-    if (!isVaildPtr((long)(matrixAddr + 15 * 0x4))) return false;
-
-    float matrix[16];
-    if (!ESPReadRaw(matrixAddr, matrix, sizeof(matrix))) return false;
-    int nonZero = 0;
-    for (int i = 0; i < 16; i++) {
-        if (!isfinite(matrix[i]) || fabsf(matrix[i]) > 1000000.0f) return false;
-        if (fabsf(matrix[i]) > 0.000001f) nonZero++;
+    uint64_t nativeCamera = 0;
+    if (!ESPReadRaw(camera + 0x10, &nativeCamera, sizeof(nativeCamera)) ||
+        !isVaildPtr((long)nativeCamera)) {
+        return false;
     }
-    // A perspective view-projection matrix can legitimately have matrix[15] == 0,
-    // so only require a sane, non-empty finite matrix here.
-    if (nonZero < 4) return false;
+    float matrix[16];
+    if (!ESPResolveNativeCameraViewProj(nativeCamera, matrix, NULL)) return false;
     if (outMatrix != NULL) memcpy(outMatrix, matrix, sizeof(matrix));
     return true;
 }
@@ -591,19 +740,30 @@ uint64_t CameraMain(uint64_t matchgame) {
     return camera;
 }
 
-float* GetViewMatrix(uint64_t cameraMain) {
+float* GetViewMatrixEx(uint64_t cameraMain, uint64_t *outOffset, bool *outValid) {
     static float matrix[16];
     static float zeroMatrix[16] = {0};
+    if (outOffset != NULL) *outOffset = 0;
+    if (outValid != NULL) *outValid = false;
     if (!isVaildPtr((long)cameraMain)) return zeroMatrix;
 
-    uint64_t v1 = ReadAddr<uint64_t>(cameraMain + 0x10);
-    if (!isVaildPtr((long)v1)) return zeroMatrix;
-    
-    for (int i = 0; i < 16; i++) {
-        matrix[i] = ReadAddr<float>(v1 + 0xD8 + i * 0x4);
+    uint64_t nativeCamera = 0;
+    if (!ESPReadRaw(cameraMain + 0x10, &nativeCamera, sizeof(nativeCamera)) ||
+        !isVaildPtr((long)nativeCamera)) {
+        return zeroMatrix;
     }
-    
+
+    uint32_t offset = 0;
+    float resolved[16];
+    if (!ESPResolveNativeCameraViewProj(nativeCamera, resolved, &offset)) return zeroMatrix;
+    memcpy(matrix, resolved, sizeof(matrix));
+    if (outOffset != NULL) *outOffset = offset;
+    if (outValid != NULL) *outValid = true;
     return matrix;
+}
+
+float* GetViewMatrix(uint64_t cameraMain) {
+    return GetViewMatrixEx(cameraMain, NULL, NULL);
 }
 
 uint64_t getTransNode(uint64_t BodyPart) {
@@ -611,12 +771,20 @@ uint64_t getTransNode(uint64_t BodyPart) {
     return ReadAddr<uint64_t>(BodyPart + 0x10);
 }
 
-static bool ESPGetNodeWorldPosition(uint64_t node, Vector3 *outPosition) {
+static bool ESPGetNodeWorldPositionDiag(uint64_t node, Vector3 *outPosition,
+                                        ESPTransformDiag *outDiag,
+                                        uint64_t *outNodeTransform) {
+    if (outPosition != NULL) *outPosition = Vector3();
+    if (outDiag != NULL) memset(outDiag, 0, sizeof(*outDiag));
+    if (outNodeTransform != NULL) *outNodeTransform = 0;
     if (!isVaildPtr((long)node)) return false;
+
     uint64_t transform = getTransNode(node);
+    if (outNodeTransform != NULL) *outNodeTransform = transform;
     if (!isVaildPtr((long)transform)) return false;
 
-    Vector3 position = getPositionExt(transform);
+    Vector3 position;
+    if (!ESPGetTransformPositionDiag(transform, &position, outDiag)) return false;
     if (!isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z)) return false;
     if (fabsf(position.x) > 100000.0f || fabsf(position.y) > 100000.0f ||
         fabsf(position.z) > 100000.0f) return false;
@@ -626,65 +794,164 @@ static bool ESPGetNodeWorldPosition(uint64_t node, Vector3 *outPosition) {
     return true;
 }
 
+static void ESPLogBoneCandidate(const char *reason, uint64_t player, int fieldOffset,
+                                uint64_t node, uint64_t transform, const ESPTransformDiag &diag,
+                                const Vector3 &pos, bool ok) {
+    NSLog(@"[Flork] bone %s player=0x%llx field=0x%x node=0x%llx xform=0x%llx "
+          @"native=0x%llx state=0x%llx idxWord=0x%llx idx=%d nodeData=0x%llx parents=0x%llx "
+          @"steps=%d lastParent=%d stage=%d ok=%d pos=(%.2f,%.2f,%.2f)",
+          reason, (unsigned long long)player, fieldOffset,
+          (unsigned long long)node, (unsigned long long)transform,
+          (unsigned long long)diag.nativeTransform, (unsigned long long)diag.state,
+          (unsigned long long)diag.rawIndexWord, diag.index,
+          (unsigned long long)diag.nodeData, (unsigned long long)diag.parentIndices,
+          diag.steps, diag.lastParent, diag.failStage, ok ? 1 : 0,
+          pos.x, pos.y, pos.z);
+}
+
+struct ESPBoneCandidate {
+    int offset;
+    float y;
+    Vector3 position;
+};
+
 static bool ESPResolveBoneOffsets(uint64_t player) {
     if (!isVaildPtr((long)player)) return false;
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (gLastBoneResolveAttempt != 0 && now - gLastBoneResolveAttempt < 0.5) return false;
-    gLastBoneResolveAttempt = now;
     bool logCandidates = (gLastBoneCandidateLog == 0 || now - gLastBoneCandidateLog >= 5.0);
     if (logCandidates) gLastBoneCandidateLog = now;
 
-    float bestHeadY = -FLT_MAX;
-    float bestToeY = FLT_MAX;
-    int bestHeadOffset = 0;
-    int bestToeOffset = 0;
+    ESPBoneCandidate candidates[64];
+    int candidateCount = 0;
     int validCount = 0;
+    int failCount = 0;
+    int loggedFailures = 0;
+    int loggedValid = 0;
 
     for (int i = 0; i < kPlayerITransformNodeCount; i++) {
         int offset = kPlayerITransformNodeOffsets[i];
         uint64_t node = ReadAddr<uint64_t>(player + offset);
         Vector3 position;
-        if (!ESPGetNodeWorldPosition(node, &position)) continue;
+        ESPTransformDiag diag;
+        uint64_t transform = 0;
+        bool ok = ESPGetNodeWorldPositionDiag(node, &position, &diag, &transform);
+        if (!ok) {
+            failCount++;
+            if (logCandidates && loggedFailures < 3) {
+                loggedFailures++;
+                ESPLogBoneCandidate("fail", player, offset, node, transform, diag, position, false);
+            }
+            continue;
+        }
 
         validCount++;
-        if (logCandidates) {
-            NSLog(@"[Flork] bone candidate 0x%x node=0x%llx pos=(%.2f,%.2f,%.2f)",
-                  offset, (unsigned long long)node, position.x, position.y, position.z);
+        if (logCandidates && loggedValid < 3) {
+            loggedValid++;
+            ESPLogBoneCandidate("ok", player, offset, node, transform, diag, position, true);
         }
-
-        if (position.y > bestHeadY) {
-            bestHeadY = position.y;
-            bestHeadOffset = offset;
-        }
-        if (position.y < bestToeY) {
-            bestToeY = position.y;
-            bestToeOffset = offset;
+        if (candidateCount < 64) {
+            candidates[candidateCount].offset = offset;
+            candidates[candidateCount].y = position.y;
+            candidates[candidateCount].position = position;
+            candidateCount++;
         }
     }
 
-    if (validCount < 3 || bestHeadOffset == 0 || bestToeOffset == 0) {
-        NSLog(@"[Flork] bone resolution failed (valid=%d)", validCount);
+    if (validCount < 3 || candidateCount < 3) {
+        if (gLastBoneFailureLog == 0 || now - gLastBoneFailureLog >= 2.0) {
+            gLastBoneFailureLog = now;
+            NSLog(@"[Flork] bone resolution failed player=0x%llx valid=%d failed=%d",
+                  (unsigned long long)player, validCount, failCount);
+        }
         return false;
     }
-    if (bestHeadY - bestToeY < 0.05f) {
-        NSLog(@"[Flork] bone resolution rejected (headY=%.2f toeY=%.2f)", bestHeadY, bestToeY);
+
+    // Pick the tallest vertical pair that still looks like a humanoid skeleton
+    // (0.05..4.0 world units). This avoids a stray far-away node taking over
+    // the head/toe extremes. If no pair fits, fall back to the overall extremes.
+    float bestSpan = -1.0f;
+    int bestHeadOffset = 0;
+    int bestToeOffset = 0;
+    float bestHeadY = 0.0f;
+    float bestToeY = 0.0f;
+    for (int i = 0; i < candidateCount; i++) {
+        for (int j = 0; j < candidateCount; j++) {
+            if (i == j) continue;
+            float span = candidates[i].y - candidates[j].y;
+            if (span < 0.05f || span > 4.0f) continue;
+            if (span > bestSpan) {
+                bestSpan = span;
+                bestHeadOffset = candidates[i].offset;
+                bestToeOffset = candidates[j].offset;
+                bestHeadY = candidates[i].y;
+                bestToeY = candidates[j].y;
+            }
+        }
+    }
+    if (bestHeadOffset == 0 || bestToeOffset == 0) {
+        for (int i = 0; i < candidateCount; i++) {
+            if (candidates[i].y > bestHeadY) {
+                bestHeadY = candidates[i].y;
+                bestHeadOffset = candidates[i].offset;
+            }
+            if (candidates[i].y < bestToeY) {
+                bestToeY = candidates[i].y;
+                bestToeOffset = candidates[i].offset;
+            }
+        }
+    }
+    if (bestHeadOffset == 0 || bestToeOffset == 0 || bestHeadY - bestToeY < 0.05f) {
+        if (gLastBoneFailureLog == 0 || now - gLastBoneFailureLog >= 2.0) {
+            gLastBoneFailureLog = now;
+            NSLog(@"[Flork] bone resolution rejected player=0x%llx headY=%.2f toeY=%.2f valid=%d",
+                  (unsigned long long)player, bestHeadY, bestToeY, validCount);
+        }
         return false;
     }
 
     gHeadNodeOffset = bestHeadOffset;
     gToeNodeOffset = bestToeOffset;
     NSLog(@"[Flork] bone offsets resolved: head=0x%x toe=0x%x "
-          @"(headY=%.2f toeY=%.2f valid=%d)",
-          gHeadNodeOffset, gToeNodeOffset, bestHeadY, bestToeY, validCount);
+          @"(headY=%.2f toeY=%.2f span=%.2f valid=%d player=0x%llx)",
+          gHeadNodeOffset, gToeNodeOffset, bestHeadY, bestToeY,
+          bestHeadY - bestToeY, validCount, (unsigned long long)player);
     return true;
+}
+
+bool ESPEnsureBoneOffsets(uint64_t primaryPlayer, const uint64_t *fallbackPlayers, int fallbackCount) {
+    if (gHeadNodeOffset != 0 && gToeNodeOffset != 0) return true;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gLastBoneResolveAttempt != 0 && now - gLastBoneResolveAttempt < 0.25) return false;
+    gLastBoneResolveAttempt = now;
+
+    if (isVaildPtr((long)primaryPlayer) && ESPResolveBoneOffsets(primaryPlayer)) return true;
+    if (fallbackPlayers != NULL) {
+        int limit = fallbackCount;
+        if (limit > 8) limit = 8;
+        for (int i = 0; i < limit; i++) {
+            uint64_t p = fallbackPlayers[i];
+            if (!isVaildPtr((long)p) || p == primaryPlayer) continue;
+            if (ESPResolveBoneOffsets(p)) return true;
+        }
+    }
+    return false;
+}
+
+bool ESPIsBoneResolved(void) {
+    return gHeadNodeOffset != 0 && gToeNodeOffset != 0;
+}
+
+void ESPGetResolvedBoneOffsets(int *outHeadOffset, int *outToeOffset) {
+    if (outHeadOffset != NULL) *outHeadOffset = gHeadNodeOffset;
+    if (outToeOffset != NULL) *outToeOffset = gToeNodeOffset;
 }
 
 uint64_t getHead(uint64_t player) {
     if (!isVaildPtr((long)player)) return 0;
 
     if (gHeadNodeOffset == 0 || gToeNodeOffset == 0) {
-        if (!ESPResolveBoneOffsets(player)) return 0;
+        if (!ESPEnsureBoneOffsets(player, NULL, 0)) return 0;
     }
 
     uint64_t node = ReadAddr<uint64_t>(player + gHeadNodeOffset);
@@ -698,7 +965,7 @@ uint64_t getRightToeNode(uint64_t player) {
     if (!isVaildPtr((long)player)) return 0;
 
     if (gHeadNodeOffset == 0 || gToeNodeOffset == 0) {
-        if (!ESPResolveBoneOffsets(player)) return 0;
+        if (!ESPEnsureBoneOffsets(player, NULL, 0)) return 0;
     }
 
     uint64_t node = ReadAddr<uint64_t>(player + gToeNodeOffset);
@@ -713,11 +980,22 @@ uint64_t getLocalPlayer(uint64_t match) {
     return ReadAddr<uint64_t>(match + 0xD8);
 }
 
-bool isLocalTeamMate(uint64_t localPlayer, uint64_t Player) {
-    if (!isVaildPtr((long)localPlayer) || !isVaildPtr((long)Player)) return false;
+bool ESPReadPlayerId(uint64_t player, COW_GamePlay_PlayerID_o *outId) {
+    if (outId != NULL) memset(outId, 0, sizeof(*outId));
+    if (!isVaildPtr((long)player)) return false;
 
-    COW_GamePlay_PlayerID_o myPlayerID = ReadAddr<COW_GamePlay_PlayerID_o>(localPlayer + 0x410);
-    COW_GamePlay_PlayerID_o PlayerID = ReadAddr<COW_GamePlay_PlayerID_o>(Player + 0x410);
+    COW_GamePlay_PlayerID_o id;
+    if (!ESPReadRaw(player + 0x410, &id, sizeof(id))) return false;
+    if (outId != NULL) *outId = id;
+    return true;
+}
+
+bool isLocalTeamMate(uint64_t localPlayer, uint64_t Player) {
+    COW_GamePlay_PlayerID_o myPlayerID;
+    COW_GamePlay_PlayerID_o PlayerID;
+    if (!ESPReadPlayerId(localPlayer, &myPlayerID) || !ESPReadPlayerId(Player, &PlayerID)) {
+        return false;
+    }
     
     int myTeamID = myPlayerID.m_TeamID;
     int TeamID = PlayerID.m_TeamID;

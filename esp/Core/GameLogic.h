@@ -10,6 +10,8 @@ uint64_t getMatchGame(uint64_t Moudule_Base);
 uint64_t getMatch(uint64_t matchgame);
 uint64_t CameraMain(uint64_t matchgame);
 float* GetViewMatrix(uint64_t cameraMain);
+// Checked camera view-projection resolver. outOffset/outValid are optional.
+float* GetViewMatrixEx(uint64_t cameraMain, uint64_t *outOffset, bool *outValid);
 uint64_t getTransNode(uint64_t BodyPart);
 uint64_t getHead(uint64_t player);
 uint64_t getRightToeNode(uint64_t player);
@@ -18,6 +20,15 @@ int GetDataUInt16(uint64_t player, int varID);
 int get_CurHP(uint64_t Player);
 int get_MaxHP(uint64_t Player);
 bool isLocalTeamMate(uint64_t localPlayer, uint64_t Player);
+// Reads the inline BEADLMGGGGL (COW_GamePlay_PlayerID_o, 0x18 bytes) at
+// Player+0x410 from dump.cs. Returns false if the read fails.
+bool ESPReadPlayerId(uint64_t player, COW_GamePlay_PlayerID_o *outId);
+// Resolves the shared Player ITransformNode head/toe offsets (dump.cs 1.135.1
+// TypeDef 32128). Tries primaryPlayer first, then fallbackPlayers in order.
+// Throttled to one resolution pass per 0.25 s.
+bool ESPEnsureBoneOffsets(uint64_t primaryPlayer, const uint64_t *fallbackPlayers, int fallbackCount);
+bool ESPIsBoneResolved(void);
+void ESPGetResolvedBoneOffsets(int *outHeadOffset, int *outToeOffset);
 
 enum ESPGameFacadeState {
     ESPGameFacadeStateInvalid = 0,          // slot unreadable / not a class pointer

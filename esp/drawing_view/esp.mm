@@ -1,5 +1,6 @@
 #import "esp.h"
 #import <cmath>
+#include <cstring>
 
 #define sWidth  [UIScreen mainScreen].bounds.size.width
 #define sHeight [UIScreen mainScreen].bounds.size.height
@@ -257,8 +258,38 @@ uint64_t Moudule_Base = 0;
     }
     
     uint64_t mainCameraTransform = ReadAddr<uint64_t>(myPawnObject + 0x3F0);
-    Vector3 myLocation = getPositionExt(mainCameraTransform);
-    
+    ESPTransformDiag myLocDiag;
+    memset(&myLocDiag, 0, sizeof(myLocDiag));
+    Vector3 myLocation;
+    bool myLocChain = ESPGetTransformPositionDiag(mainCameraTransform, &myLocation, &myLocDiag);
+    bool myLocationValid = myLocChain &&
+        std::isfinite(myLocation.x) && std::isfinite(myLocation.y) && std::isfinite(myLocation.z) &&
+        fabsf(myLocation.x) <= 100000.0f && fabsf(myLocation.y) <= 100000.0f &&
+        fabsf(myLocation.z) <= 100000.0f &&
+        (fabsf(myLocation.x) + fabsf(myLocation.y) + fabsf(myLocation.z)) >= 0.001f;
+
+    static bool lastMyLocationValid = false;
+    if (myLocationValid != lastMyLocationValid) {
+        lastMyLocationValid = myLocationValid;
+        if (myLocationValid) {
+            NSLog(@"[Flork] myLocation=(%.2f,%.2f,%.2f) xform=0x%llx native=0x%llx state=0x%llx idx=%d steps=%d",
+                  myLocation.x, myLocation.y, myLocation.z,
+                  (unsigned long long)mainCameraTransform,
+                  (unsigned long long)myLocDiag.nativeTransform,
+                  (unsigned long long)myLocDiag.state, myLocDiag.index, myLocDiag.steps);
+        } else {
+            NSLog(@"[Flork] myLocation INVALID xform=0x%llx chain=%d stage=%d native=0x%llx "
+                  @"state=0x%llx idxWord=0x%llx idx=%d nodeData=0x%llx parents=0x%llx "
+                  @"steps=%d lastParent=%d raw=(%.2f,%.2f,%.2f)",
+                  (unsigned long long)mainCameraTransform, myLocChain ? 1 : 0, myLocDiag.failStage,
+                  (unsigned long long)myLocDiag.nativeTransform, (unsigned long long)myLocDiag.state,
+                  (unsigned long long)myLocDiag.rawIndexWord, myLocDiag.index,
+                  (unsigned long long)myLocDiag.nodeData, (unsigned long long)myLocDiag.parentIndices,
+                  myLocDiag.steps, myLocDiag.lastParent,
+                  myLocation.x, myLocation.y, myLocation.z);
+        }
+    }
+
     uint64_t trackedPlayers[ESP_MAX_MATCH_PLAYERS];
     char containerDiag[256] = {0};
     int coutValue = ESPCollectMatchPlayers(match, myPawnObject, trackedPlayers,
@@ -269,49 +300,189 @@ uint64_t Moudule_Base = 0;
                                   containerDiag[0] ? containerDiag : "cls=?"]];
         return;
     }
-    
-    float *matrix = GetViewMatrix(camera);
+
+    uint64_t camMatrixOffset = 0;
+    bool camMatrixValid = false;
+    float *matrix = GetViewMatrixEx(camera, &camMatrixOffset, &camMatrixValid);
+    static uint64_t lastMatrixOffset = 0;
+    static bool lastMatrixValid = false;
+    if (camMatrixOffset != lastMatrixOffset || camMatrixValid != lastMatrixValid) {
+        lastMatrixOffset = camMatrixOffset;
+        lastMatrixValid = camMatrixValid;
+        NSLog(@"[Flork] view matrix %s offset=0x%llx valid=%d",
+              camMatrixValid ? "ready" : "MISSING",
+              (unsigned long long)camMatrixOffset, camMatrixValid ? 1 : 0);
+    }
+
+    if (!ESPIsBoneResolved()) {
+        // Resolve the shared ITransformNode offsets using the local player first
+        // (its skeleton is always loaded), then a few collected players.
+        ESPEnsureBoneOffsets(myPawnObject, trackedPlayers, coutValue);
+    }
+
+    COW_GamePlay_PlayerID_o localId;
+    memset(&localId, 0, sizeof(localId));
+    bool localIdOk = ESPReadPlayerId(myPawnObject, &localId);
+    COW_GamePlay_PlayerID_o playerIds[ESP_MAX_MATCH_PLAYERS];
+    bool playerIdsOk[ESP_MAX_MATCH_PLAYERS];
+    memset(playerIds, 0, sizeof(playerIds));
+    memset(playerIdsOk, 0, sizeof(playerIdsOk));
+    int localTeamMatches = 0;
+    for (int i = 0; i < coutValue && i < ESP_MAX_MATCH_PLAYERS; i++) {
+        uint64_t p = trackedPlayers[i];
+        bool ok = ESPReadPlayerId(p, &playerIds[i]);
+        playerIdsOk[i] = ok;
+        if (ok && localIdOk && p != myPawnObject &&
+            playerIds[i].m_TeamID == localId.m_TeamID) {
+            localTeamMatches++;
+        }
+    }
+    // Only trust m_TeamID for teammate filtering when it is a non-zero team id
+    // shared by at most a full squad (<= 4 including the local player). If every
+    // player appears to share it (e.g. all zero/wrong field), filtering would
+    // hide everyone, so it is disabled for this frame.
+    bool teamFilterUsable = localIdOk && localId.m_TeamID != 0 &&
+                            localTeamMatches >= 1 && localTeamMatches <= 4;
+
+    CFTimeInterval diagNow = CACurrentMediaTime();
+    static CFTimeInterval lastDiagLog = 0;
+    bool diagDue = (lastDiagLog == 0 || diagNow - lastDiagLog >= 2.0);
+    if (diagDue) lastDiagLog = diagNow;
+    static int lastFrameBoxCount = 0;
+    bool detailDue = diagDue && lastFrameBoxCount == 0;
+    int loggedPlayers = 0;
+
+    int selfSkips = 0, invalidSkips = 0, teamSkips = 0, nameEmpty = 0;
+    int headNodeFails = 0, toeNodeFails = 0, headPosFails = 0, toePosFails = 0;
+    int w2sFails = 0, distSkips = 0, boxHeightSkips = 0;
 
     if (viewWidth > 0 && viewHeight > 0) {
         for (int i = 0; i < coutValue; i++) {
             uint64_t PawnObject = trackedPlayers[i];
-            if (!isVaildPtr((long)PawnObject) || PawnObject == myPawnObject) continue;
+            if (!isVaildPtr((long)PawnObject)) {
+                invalidSkips++;
+                continue;
+            }
+            if (PawnObject == myPawnObject) {
+                selfSkips++;
+                continue;
+            }
 
-            bool isLocalTeam = isLocalTeamMate(myPawnObject, PawnObject);
-            if (isLocalTeam) continue;
-            
+            COW_GamePlay_PlayerID_o pid = playerIds[i];
+            bool pidOk = playerIdsOk[i];
+            bool teamSkip = teamFilterUsable && pidOk && (pid.m_TeamID == localId.m_TeamID);
+
             NSString *Name = GetNickName(PawnObject);
-            if (Name.length == 0) continue;
+            NSUInteger nameLen = Name.length;
+            if (nameLen == 0) nameEmpty++;
 
             int CurHP = get_CurHP(PawnObject);
             int MaxHP = get_MaxHP(PawnObject);
             (void)CurHP;
             (void)MaxHP;
 
-            Vector3 HeadLocation     = getPositionExt(getHead(PawnObject));
-            HeadLocation.y           += 0.2f;
+            int headOff = 0, toeOff = 0;
+            ESPGetResolvedBoneOffsets(&headOff, &toeOff);
+            uint64_t headTransform = getHead(PawnObject);
+            uint64_t toeTransform = getRightToeNode(PawnObject);
 
-            Vector3 RightToePos      = getPositionExt(getRightToeNode(PawnObject));
-            
-            Vector3 w2sHeadLocation  = WorldToScreen(HeadLocation, matrix, viewWidth, viewHeight);
-            Vector3 w2sRightToePos   = WorldToScreen(RightToePos, matrix, viewWidth, viewHeight);
+            Vector3 headWorld, toeWorld;
+            ESPTransformDiag headDiag, toeDiag;
+            memset(&headDiag, 0, sizeof(headDiag));
+            memset(&toeDiag, 0, sizeof(toeDiag));
+            bool headChain = isVaildPtr((long)headTransform) &&
+                             ESPGetTransformPositionDiag(headTransform, &headWorld, &headDiag);
+            bool toeChain = isVaildPtr((long)toeTransform) &&
+                            ESPGetTransformPositionDiag(toeTransform, &toeWorld, &toeDiag);
+            if (!headChain) headWorld = Vector3();
+            if (!toeChain) toeWorld = Vector3();
+            bool headPosOk = headChain &&
+                std::isfinite(headWorld.x) && std::isfinite(headWorld.y) && std::isfinite(headWorld.z) &&
+                fabsf(headWorld.x) <= 100000.0f && fabsf(headWorld.y) <= 100000.0f &&
+                fabsf(headWorld.z) <= 100000.0f &&
+                (fabsf(headWorld.x) + fabsf(headWorld.y) + fabsf(headWorld.z)) >= 0.001f;
+            bool toePosOk = toeChain &&
+                std::isfinite(toeWorld.x) && std::isfinite(toeWorld.y) && std::isfinite(toeWorld.z) &&
+                fabsf(toeWorld.x) <= 100000.0f && fabsf(toeWorld.y) <= 100000.0f &&
+                fabsf(toeWorld.z) <= 100000.0f &&
+                (fabsf(toeWorld.x) + fabsf(toeWorld.y) + fabsf(toeWorld.z)) >= 0.001f;
 
-            if (!std::isfinite(w2sHeadLocation.x) || !std::isfinite(w2sHeadLocation.y) ||
-                !std::isfinite(w2sRightToePos.x) || !std::isfinite(w2sRightToePos.y)) {
-                continue;
-            }
-            
-            float dis = Vector3::Distance(myLocation, HeadLocation);
-            if (!std::isfinite(dis) || dis > 220.0f) continue;
+            Vector3 headForScreen = headPosOk ? headWorld : Vector3();
+            if (headPosOk) headForScreen.y += 0.2f;
+            Vector3 toeForScreen = toePosOk ? toeWorld : Vector3();
 
-            float boxHeight = fabsf(w2sHeadLocation.y - w2sRightToePos.y);
+            Vector3 w2sHead = WorldToScreen(headForScreen, matrix, viewWidth, viewHeight);
+            Vector3 w2sToe = WorldToScreen(toeForScreen, matrix, viewWidth, viewHeight);
+            bool w2sOk = std::isfinite(w2sHead.x) && std::isfinite(w2sHead.y) &&
+                         std::isfinite(w2sToe.x) && std::isfinite(w2sToe.y);
+
+            // Without a valid local-player position the distance test cannot be
+            // trusted, so it is skipped instead of rejecting every player.
+            float dis = myLocationValid ? Vector3::Distance(myLocation, headForScreen) : 0.0f;
+            bool distOk = !myLocationValid || (std::isfinite(dis) && dis <= 220.0f);
+
+            float boxHeight = fabsf(w2sHead.y - w2sToe.y);
             float boxWidth = boxHeight * 0.5f;
-            if (!std::isfinite(boxHeight) || boxHeight < 2.0f || boxHeight > viewHeight * 4.0f) continue;
+            float x = w2sHead.x - boxWidth * 0.5f;
+            float y = w2sHead.y;
+            bool boxOk = w2sOk && std::isfinite(boxHeight) && std::isfinite(boxWidth) &&
+                         std::isfinite(x) && std::isfinite(y) &&
+                         boxHeight >= 0.5f && boxHeight <= viewHeight * 4.0f;
 
-            float x = w2sHeadLocation.x - boxWidth * 0.5f;
-            float y = w2sHeadLocation.y;
-            if (!std::isfinite(x) || !std::isfinite(y)) continue;
-            
+            const char *reason = "ok";
+            if (teamSkip) {
+                teamSkips++;
+                reason = "team";
+            } else if (!isVaildPtr((long)headTransform)) {
+                headNodeFails++;
+                reason = "headNode";
+            } else if (!isVaildPtr((long)toeTransform)) {
+                toeNodeFails++;
+                reason = "toeNode";
+            } else if (!headPosOk) {
+                headPosFails++;
+                reason = "headPos";
+            } else if (!toePosOk) {
+                toePosFails++;
+                reason = "toePos";
+            } else if (!w2sOk) {
+                w2sFails++;
+                reason = "w2s";
+            } else if (!distOk) {
+                distSkips++;
+                reason = "dist";
+            } else if (!boxOk) {
+                boxHeightSkips++;
+                reason = "boxHeight";
+            }
+
+            bool logThis = detailDue && loggedPlayers < 3;
+            if (logThis) {
+                loggedPlayers++;
+                NSLog(@"[Flork] p[%d] ptr=0x%llx reason=%s teamF=%d teamSkip=%d "
+                      @"pidOk=%d{v=0x%x id=0x%x t=%u s=%u mask=0x%llx} "
+                      @"headOff=0x%x toeOff=0x%x headT=0x%llx headChain=%d headStage=%d "
+                      @"headPos=(%.2f,%.2f,%.2f) toeT=0x%llx toeChain=%d toeStage=%d "
+                      @"toePos=(%.2f,%.2f,%.2f) w2sH=(%.1f,%.1f) w2sT=(%.1f,%.1f) "
+                      @"dist=%.2f myLoc=%d boxH=%.2f boxW=%.2f nameLen=%lu",
+                      i, (unsigned long long)PawnObject, reason,
+                      teamFilterUsable ? 1 : 0, teamSkip ? 1 : 0,
+                      pidOk ? 1 : 0, pid.m_Value, pid.m_ID,
+                      (unsigned)pid.m_TeamID, (unsigned)pid.m_ShortID,
+                      (unsigned long long)pid.m_IDMask,
+                      headOff, toeOff, (unsigned long long)headTransform,
+                      headChain ? 1 : 0, headDiag.failStage,
+                      headWorld.x, headWorld.y, headWorld.z,
+                      (unsigned long long)toeTransform,
+                      toeChain ? 1 : 0, toeDiag.failStage,
+                      toeWorld.x, toeWorld.y, toeWorld.z,
+                      w2sHead.x, w2sHead.y, w2sToe.x, w2sToe.y,
+                      dis, myLocationValid ? 1 : 0, boxHeight, boxWidth,
+                      (unsigned long)nameLen);
+            }
+
+            if (strcmp(reason, "ok") != 0) continue;
+
             countObject++;
 
             ESPBox espBox;
@@ -325,11 +496,39 @@ uint64_t Moudule_Base = 0;
             [boxesMutable addObject:val];
         }
     }
+    lastFrameBoxCount = countObject;
 
     if (countObject == 0) {
-        [self updateStatusText:[NSString stringWithFormat:@"In match\n%d players found; none drawable yet (bones/names/distance)", coutValue]];
+        [self updateStatusText:[NSString stringWithFormat:
+            @"In match\n%d found, 0 boxes (cam=0x%llx %s, myLoc=%s, teamF=%d, name0=%d)\n"
+            @"skip: self=%d inv=%d team=%d headNode=%d toeNode=%d headPos=%d toePos=%d w2s=%d dist=%d h=%d",
+            coutValue, (unsigned long long)camMatrixOffset,
+            camMatrixValid ? "ok" : "INVALID",
+            myLocationValid ? "ok" : "bad",
+            teamFilterUsable ? 1 : 0, nameEmpty,
+            selfSkips, invalidSkips, teamSkips, headNodeFails, toeNodeFails,
+            headPosFails, toePosFails, w2sFails, distSkips, boxHeightSkips]];
     } else {
         [self updateStatusText:@""];
+    }
+
+    static int lastLoggedBoxes = -1;
+    if (diagDue || countObject != lastLoggedBoxes) {
+        lastLoggedBoxes = countObject;
+        int boneHead = 0, boneToe = 0;
+        ESPGetResolvedBoneOffsets(&boneHead, &boneToe);
+        NSLog(@"[Flork] summary players=%d boxes=%d self=%d inv=%d team=%d(name0=%d) "
+              @"headNode=%d toeNode=%d headPos=%d toePos=%d w2s=%d dist=%d h=%d "
+              @"camOff=0x%llx camValid=%d myLoc=%d boneOff=(0x%x,0x%x) "
+              @"localId(ok=%d,v=0x%x,t=%u,s=%u) teamF=%d same=%d",
+              coutValue, countObject, selfSkips, invalidSkips, teamSkips, nameEmpty,
+              headNodeFails, toeNodeFails, headPosFails, toePosFails,
+              w2sFails, distSkips, boxHeightSkips,
+              (unsigned long long)camMatrixOffset, camMatrixValid ? 1 : 0,
+              myLocationValid ? 1 : 0, boneHead, boneToe,
+              localIdOk ? 1 : 0, localId.m_Value, (unsigned)localId.m_TeamID,
+              (unsigned)localId.m_ShortID, teamFilterUsable ? 1 : 0,
+              localTeamMatches);
     }
 
     static int lastCountObject = -1;
