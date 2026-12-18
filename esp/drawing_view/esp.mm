@@ -251,6 +251,30 @@ static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
     return n;
 }
 
+static int ESPViewMatrixScore(uint64_t addr)
+{
+    float m[16];
+    if (!_read(addr, m, sizeof(m))) return 0;
+    for (int i = 0; i < 16; i++) if (!std::isfinite(m[i])) return 0;
+    int s = 0;
+    if (fabsf(m[15] - 1.0f) < 1e-3f) s += 3;
+    if (fabsf(m[3]) < 1e-4f) s++;
+    if (fabsf(m[7]) < 1e-4f) s++;
+    if (fabsf(m[11]) < 1e-4f) s++;
+    if (fabsf(m[0]) > 1e-6f) s++;
+    if (fabsf(m[5]) > 1e-6f) s++;
+    if (fabsf(m[10]) > 1e-6f) s++;
+    return (s >= 7) ? s : 0;
+}
+
+static int ESPFindViewMatrixIn(uint64_t base, uint64_t *outOff)
+{
+    for (uint64_t o = 0; o <= 0x3000; o += 4) {
+        if (ESPViewMatrixScore(base + o) > 0) { *outOff = o; return 1; }
+    }
+    return 0;
+}
+
 static int ESPMatrixScore(uint64_t addr)
 {
     float m[16];
@@ -279,6 +303,8 @@ static bool ESPObjectHasClass(uint64_t obj, const char *want)
 }
 
 static float gMatrixBuf[16];
+static int gDiagNatValid = 0, gDiagCamObjs = 0, gDiagViewMats = 0;
+static uint64_t gDiagMgr = 0;
 static uint64_t gMatHop = 0, gMatBaseOff = 0, gMatOff = 0;
 static bool gMatCacheValid = false;
 
@@ -286,6 +312,7 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
                                    uint64_t *outOff, bool *outValid)
 {
     *outValid = false;
+    gDiagNatValid = 0; gDiagCamObjs = 0; gDiagViewMats = 0; gDiagMgr = 0;
 
     if (gMatCacheValid) {
         uint64_t b = 0;
@@ -311,6 +338,7 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
     NSLog(@"[Flork] stageA camera=0x%llx nat=0x%llx", (unsigned long long)camera,
           (unsigned long long)nat);
     if (isVaildPtr((long)nat)) {
+        gDiagNatValid = 1;
         for (uint64_t mo = 0; mo <= 0x2000; mo += 4) {
             if (ESPMatrixScore(nat + mo) > 0) {
                 gMatHop = 0; gMatBaseOff = 0x10; gMatOff = mo; gMatCacheValid = true;
@@ -325,8 +353,8 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
 
     // Stage B: find an object of class Camera inside the camera manager.
     uint64_t mgr = ReadAddr<uint64_t>(match + 0xD8);
+    gDiagMgr = mgr;
     NSLog(@"[Flork] stageB manager=0x%llx", (unsigned long long)mgr);
-    if (!isVaildPtr((long)mgr)) return NULL;
 
     int cameraHits = 0;
     for (uint64_t bo = 0x8; bo <= 0x600; bo += 8) {
@@ -345,8 +373,27 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
                 return gMatrixBuf;
             }
         }
+        uint64_t vo = 0;
+        if (ESPFindViewMatrixIn(base, &vo)) {
+            gDiagViewMats++;
+        }
     }
     NSLog(@"[Flork] matrix unresolved, Camera objects found=%d", cameraHits);
+
+    for (uint64_t bo = 0x8; bo <= 0x1000; bo += 8) {
+        uint64_t p = ReadAddr<uint64_t>(match + bo);
+        if (!ESPObjectHasClass(p, "Camera")) continue;
+        gDiagCamObjs++;
+        uint64_t n2 = ReadAddr<uint64_t>(p + 0x10);
+        uint64_t base = isVaildPtr((long)n2) ? n2 : p;
+        uint64_t vo = 0;
+        if (ESPFindViewMatrixIn(base, &vo)) {
+            gDiagViewMats++;
+            NSLog(@"[Flork] VIEW matrix match+0x%llx off=0x%llx", bo, vo);
+        }
+    }
+    NSLog(@"[Flork] diag natV=%d mgr=0x%llx camObjs=%d viewMats=%d",
+          gDiagNatValid, (unsigned long long)gDiagMgr, gDiagCamObjs, gDiagViewMats);
     return NULL;
 }
 
@@ -507,8 +554,9 @@ static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
     float *matrix = ESPResolveViewMatrix(match, camera, &camMatrixOffset, &camMatrixValid);
     if (!camMatrixValid || !matrix) {
         [self updateStatusText:[NSString stringWithFormat:
-            @"In match\ncamera 0x%llx, no view matrix\nplayers=%d",
-            (unsigned long long)camera, coutValue]];
+            @"In match\ncam=0x%llx natV=%d mgr=0x%llx\ncamObjs=%d viewMats=%d players=%d",
+            (unsigned long long)camera, gDiagNatValid, (unsigned long long)gDiagMgr,
+            gDiagCamObjs, gDiagViewMats, coutValue]];
         return;
     }
     static uint64_t lastMatrixOffset = 0;
