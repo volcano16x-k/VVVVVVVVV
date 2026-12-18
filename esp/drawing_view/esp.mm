@@ -266,34 +266,87 @@ static int ESPMatrixScore(uint64_t addr)
     return (score >= 6) ? score : 0;
 }
 
+static bool ESPObjectHasClass(uint64_t obj, const char *want)
+{
+    if (!isVaildPtr((long)obj)) return false;
+    uint64_t klass = ReadAddr<uint64_t>(obj);
+    if (!isVaildPtr((long)klass)) return false;
+    uint64_t namePtr = ReadAddr<uint64_t>(klass + 0x10);
+    if (!isVaildPtr((long)namePtr)) return false;
+    char buf[64] = {0};
+    if (!_read(namePtr, buf, sizeof(buf) - 1)) return false;
+    return strcmp(buf, want) == 0;
+}
+
 static float gMatrixBuf[16];
-static uint64_t gMatBaseOff = 0, gMatOff = 0;
+static uint64_t gMatHop = 0, gMatBaseOff = 0, gMatOff = 0;
 static bool gMatCacheValid = false;
 
-static float *ESPResolveViewMatrix(uint64_t cameraMain, uint64_t *outOff, bool *outValid)
+static float *ESPResolveViewMatrix(uint64_t match, uint64_t camera,
+                                   uint64_t *outOff, bool *outValid)
 {
     *outValid = false;
-    if (gMatCacheValid && gMatBaseOff && gMatOff) {
-        uint64_t b = ReadAddr<uint64_t>(cameraMain + gMatBaseOff);
+
+    if (gMatCacheValid) {
+        uint64_t b = 0;
+        if (gMatHop == 0) {
+            b = camera + gMatBaseOff;
+        } else {
+            uint64_t m = ReadAddr<uint64_t>(match + 0xD8);
+            if (isVaildPtr((long)m)) {
+                uint64_t p = ReadAddr<uint64_t>(m + gMatBaseOff);
+                b = ReadAddr<uint64_t>(p + 0x10);
+                if (!isVaildPtr((long)b)) b = p;
+            }
+        }
         if (isVaildPtr((long)b) && ESPMatrixScore(b + gMatOff) > 0) {
             _read(b + gMatOff, gMatrixBuf, sizeof(gMatrixBuf));
             *outOff = gMatOff; *outValid = true;
             return gMatrixBuf;
         }
     }
-    for (uint64_t bo = 0x8; bo <= 0x500; bo += 8) {
-        uint64_t b = ReadAddr<uint64_t>(cameraMain + bo);
-        if (!isVaildPtr((long)b)) continue;
-        for (uint64_t mo = 0; mo <= 0x900; mo += 4) {
-            if (ESPMatrixScore(b + mo) > 0) {
-                gMatBaseOff = bo; gMatOff = mo; gMatCacheValid = true;
-                _read(b + mo, gMatrixBuf, sizeof(gMatrixBuf));
-                NSLog(@"[Flork] MATRIX resolved base=0x%llx off=0x%llx", bo, mo);
+
+    // Stage A: treat the hint as the camera object, follow +0x10 to native.
+    uint64_t nat = ReadAddr<uint64_t>(camera + 0x10);
+    NSLog(@"[Flork] stageA camera=0x%llx nat=0x%llx", (unsigned long long)camera,
+          (unsigned long long)nat);
+    if (isVaildPtr((long)nat)) {
+        for (uint64_t mo = 0; mo <= 0x2000; mo += 4) {
+            if (ESPMatrixScore(nat + mo) > 0) {
+                gMatHop = 0; gMatBaseOff = 0x10; gMatOff = mo; gMatCacheValid = true;
+                _read(nat + mo, gMatrixBuf, sizeof(gMatrixBuf));
+                NSLog(@"[Flork] MATRIX stageA nat=0x%llx off=0x%llx",
+                      (unsigned long long)nat, (unsigned long long)mo);
                 *outOff = mo; *outValid = true;
                 return gMatrixBuf;
             }
         }
     }
+
+    // Stage B: find an object of class Camera inside the camera manager.
+    uint64_t mgr = ReadAddr<uint64_t>(match + 0xD8);
+    NSLog(@"[Flork] stageB manager=0x%llx", (unsigned long long)mgr);
+    if (!isVaildPtr((long)mgr)) return NULL;
+
+    int cameraHits = 0;
+    for (uint64_t bo = 0x8; bo <= 0x600; bo += 8) {
+        uint64_t p = ReadAddr<uint64_t>(mgr + bo);
+        if (!ESPObjectHasClass(p, "Camera")) continue;
+        cameraHits++;
+        uint64_t n2 = ReadAddr<uint64_t>(p + 0x10);
+        uint64_t base = isVaildPtr((long)n2) ? n2 : p;
+        for (uint64_t mo = 0; mo <= 0x2000; mo += 4) {
+            if (ESPMatrixScore(base + mo) > 0) {
+                gMatHop = 1; gMatBaseOff = bo; gMatOff = mo; gMatCacheValid = true;
+                _read(base + mo, gMatrixBuf, sizeof(gMatrixBuf));
+                NSLog(@"[Flork] MATRIX stageB mgrOff=0x%llx off=0x%llx",
+                      (unsigned long long)bo, (unsigned long long)mo);
+                *outOff = mo; *outValid = true;
+                return gMatrixBuf;
+            }
+        }
+    }
+    NSLog(@"[Flork] matrix unresolved, Camera objects found=%d", cameraHits);
     return NULL;
 }
 
@@ -451,12 +504,7 @@ static float *ESPResolveViewMatrix(uint64_t cameraMain, uint64_t *outOff, bool *
 
     uint64_t camMatrixOffset = 0;
     bool camMatrixValid = false;
-    float *matrix = ESPResolveViewMatrix(camera, &camMatrixOffset, &camMatrixValid);
-    if (!matrix) {
-        matrix = GetViewMatrixEx(camera, &camMatrixOffset, &camMatrixValid);
-        NSLog(@"[Flork] scan failed, GetViewMatrixEx off=0x%llx valid=%d",
-              (unsigned long long)camMatrixOffset, camMatrixValid ? 1 : 0);
-    }
+    float *matrix = ESPResolveViewMatrix(match, camera, &camMatrixOffset, &camMatrixValid);
     if (!camMatrixValid || !matrix) {
         [self updateStatusText:[NSString stringWithFormat:
             @"In match\ncamera 0x%llx, no view matrix\nplayers=%d",
