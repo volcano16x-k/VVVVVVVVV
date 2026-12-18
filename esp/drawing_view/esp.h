@@ -12,6 +12,7 @@ struct ESPBox {
 
 - (instancetype)initWithFrame:(CGRect)frame;
 - (void)setBoxes:(NSArray<NSValue *> *)boxes;
+- (void)setBoxes:(NSArray<NSValue *> *)boxes labels:(NSArray<NSDictionary *> *)labels;
 - (void)updateBoxes;
 - (void)update_data;
 @end

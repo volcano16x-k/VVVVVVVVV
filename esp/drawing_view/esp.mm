@@ -10,6 +10,8 @@
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) CADisplayLink *displayLinkDATA;
 @property (nonatomic, strong) NSArray<NSValue *> *boxesData;
+@property (nonatomic, strong) NSArray<NSDictionary *> *labelsData;
+@property (nonatomic, strong) NSMutableArray<CATextLayer *> *labelLayers;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, copy) NSString *statusText;
 @end
@@ -23,6 +25,7 @@ uint64_t Moudule_Base = 0;
     self = [super initWithFrame:frame];
     if (self) {
         self.layers = [NSMutableArray array];
+        self.labelLayers = [NSMutableArray array];
         self.backgroundColor = [UIColor clearColor];
 
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
@@ -43,9 +46,11 @@ uint64_t Moudule_Base = 0;
     [self updateBoxes];
 }
 
-- (void)setBoxes:(NSArray<NSValue *> *)boxes
+- (void)setBoxes:(NSArray<NSValue *> *)boxes { [self setBoxes:boxes labels:nil]; }
+- (void)setBoxes:(NSArray<NSValue *> *)boxes labels:(NSArray<NSDictionary *> *)labels
 {
     _boxesData = [boxes copy];
+    _labelsData = [labels copy];
     [self updateBoxes];
 }
 
@@ -60,6 +65,8 @@ uint64_t Moudule_Base = 0;
             [layer removeFromSuperlayer];
         }
         [self.layers removeAllObjects];
+        for (CATextLayer *l in self.labelLayers) [l removeFromSuperlayer];
+        [self.labelLayers removeAllObjects];
         return;
     }
     
@@ -71,6 +78,19 @@ uint64_t Moudule_Base = 0;
         layer.cornerRadius = 3.0;
         [self.layer addSublayer:layer];
         [self.layers addObject:layer];
+
+        CATextLayer *lbl = [CATextLayer layer];
+        lbl.contentsScale = [UIScreen mainScreen].scale;
+        lbl.fontSize = 10.0;
+        lbl.font = (__bridge CFTypeRef)[UIFont monospacedSystemFontOfSize:10.0
+                                                                weight:UIFontWeightBold];
+        lbl.alignmentMode = kCAAlignmentCenter;
+        lbl.foregroundColor = [UIColor whiteColor].CGColor;
+        lbl.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5].CGColor;
+        lbl.cornerRadius = 2.0;
+        lbl.masksToBounds = YES;
+        [self.layer addSublayer:lbl];
+        [self.labelLayers addObject:lbl];
     }
 
     for (NSUInteger i = 0; i < self.layers.count; i++)
@@ -88,8 +108,32 @@ uint64_t Moudule_Base = 0;
             layer.frame = CGRectMake(box.pos.x, box.pos.y, box.width, box.height);
             [CATransaction commit];
 
+            if (i < self.labelLayers.count) {
+                CATextLayer *lbl = self.labelLayers[i];
+                if (i < self.labelsData.count) {
+                    NSDictionary *d = self.labelsData[i];
+                    NSString *nm = d[@"name"] ?: @"";
+                    int hp = [d[@"hp"] intValue];
+                    int mx = [d[@"maxhp"] intValue];
+                    lbl.string = mx > 0 ? [NSString stringWithFormat:@"%@ %d/%d", nm, hp, mx] : nm;
+                    CGFloat lw = MAX(84.0, box.width * 1.6);
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    lbl.frame = CGRectMake(box.pos.x + box.width * 0.5 - lw * 0.5,
+                                           MAX(0.0, box.pos.y - 14.0), lw, 13.0);
+                    [CATransaction commit];
+                    NSString *lblText = (NSString *)lbl.string;
+                    lbl.hidden = (lblText.length == 0);
+                } else {
+                    lbl.hidden = YES;
+                }
+            }
+
         } else {
             layer.hidden = YES;
+            if (i < self.labelLayers.count) {
+                self.labelLayers[i].hidden = YES;
+            }
         }
     }
 }
@@ -99,6 +143,8 @@ uint64_t Moudule_Base = 0;
     [self.displayLinkDATA invalidate];
     self.displayLink = nil;
     self.displayLinkDATA = nil;
+    self.labelLayers = nil;
+    self.labelsData = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -152,6 +198,25 @@ uint64_t Moudule_Base = 0;
 }
 
 #pragma mark - ESP
+
+static int ESPCollectPlayersFromList(uint64_t match, uint64_t *out, int max)
+{
+    static const uint64_t kOffs[] = { 0x158, 0x160, 0x570 };
+    int n = 0;
+    for (int k = 0; k < 3 && n == 0; k++) {
+        uint64_t list = ReadAddr<uint64_t>(match + kOffs[k]);
+        if (!isVaildPtr((long)list)) continue;
+        uint64_t items = ReadAddr<uint64_t>(list + 0x10);
+        int size = ReadAddr<int>(list + 0x18);
+        if (!isVaildPtr((long)items) || size <= 0) continue;
+        if (size > max) size = max;
+        for (int i = 0; i < size && n < max; i++) {
+            uint64_t p = ReadAddr<uint64_t>(items + 0x20 + 8 * i);
+            if (isVaildPtr((long)p)) out[n++] = p;
+        }
+    }
+    return n;
+}
 
 - (void)update_data
 {
@@ -296,6 +361,10 @@ uint64_t Moudule_Base = 0;
                                            ESP_MAX_MATCH_PLAYERS,
                                            containerDiag, sizeof(containerDiag));
     if (coutValue <= 0) {
+        coutValue = ESPCollectPlayersFromList(match, trackedPlayers, ESP_MAX_MATCH_PLAYERS);
+        NSLog(@"[Flork] fallback list collector -> %d", coutValue);
+    }
+    if (coutValue <= 0) {
         [self updateStatusText:[NSString stringWithFormat:@"In match\nNo players found\n%s",
                                   containerDiag[0] ? containerDiag : "cls=?"]];
         return;
@@ -356,7 +425,12 @@ uint64_t Moudule_Base = 0;
     int headNodeFails = 0, toeNodeFails = 0, headPosFails = 0, toePosFails = 0;
     int w2sFails = 0, distSkips = 0, boxHeightSkips = 0;
 
-    if (viewWidth > 0 && viewHeight > 0) {
+    NSMutableArray<NSDictionary *> *labelsMutable = [NSMutableArray arrayWithCapacity:16];
+
+    for (int pass = 0; pass < 2 && countObject == 0; pass++) {
+      const bool relaxed = (pass == 1);
+      if (relaxed) NSLog(@"[Flork] relaxed pass (no team filter, no distance cap)");
+      if (viewWidth > 0 && viewHeight > 0) {
         for (int i = 0; i < coutValue; i++) {
             uint64_t PawnObject = trackedPlayers[i];
             if (!isVaildPtr((long)PawnObject)) {
@@ -370,7 +444,7 @@ uint64_t Moudule_Base = 0;
 
             COW_GamePlay_PlayerID_o pid = playerIds[i];
             bool pidOk = playerIdsOk[i];
-            bool teamSkip = teamFilterUsable && pidOk && (pid.m_TeamID == localId.m_TeamID);
+            bool teamSkip = !relaxed && teamFilterUsable && pidOk && (pid.m_TeamID == localId.m_TeamID);
 
             NSString *Name = GetNickName(PawnObject);
             NSUInteger nameLen = Name.length;
@@ -419,7 +493,7 @@ uint64_t Moudule_Base = 0;
             // Without a valid local-player position the distance test cannot be
             // trusted, so it is skipped instead of rejecting every player.
             float dis = myLocationValid ? Vector3::Distance(myLocation, headForScreen) : 0.0f;
-            bool distOk = !myLocationValid || (std::isfinite(dis) && dis <= 220.0f);
+            bool distOk = relaxed || !myLocationValid || (std::isfinite(dis) && dis <= 220.0f);
 
             float boxHeight = fabsf(w2sHead.y - w2sToe.y);
             float boxWidth = boxHeight * 0.5f;
@@ -456,7 +530,7 @@ uint64_t Moudule_Base = 0;
                 reason = "boxHeight";
             }
 
-            bool logThis = detailDue && loggedPlayers < 3;
+            bool logThis = detailDue && !relaxed && loggedPlayers < 3;
             if (logThis) {
                 loggedPlayers++;
                 NSLog(@"[Flork] p[%d] ptr=0x%llx reason=%s teamF=%d teamSkip=%d "
@@ -494,7 +568,9 @@ uint64_t Moudule_Base = 0;
             
             NSValue *val = [NSValue valueWithBytes:&espBox objCType:@encode(ESPBox)];
             [boxesMutable addObject:val];
+            [labelsMutable addObject:@{ @"name": Name ?: @"", @"hp": @(CurHP), @"maxhp": @(MaxHP) }];
         }
+      }
     }
     lastFrameBoxCount = countObject;
 
@@ -537,7 +613,7 @@ uint64_t Moudule_Base = 0;
         NSLog(@"[Flork] Count: %d", countObject);
     }
     
-    self.boxes = boxesMutable;
+    [self setBoxes:boxesMutable labels:labelsMutable];
     [self setNeedsDisplay];
 }
 
